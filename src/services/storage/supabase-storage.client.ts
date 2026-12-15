@@ -712,6 +712,36 @@ export class SupabaseStorageService implements ISupabaseStorageService {
       });
     }
 
+    // Native fast-path: stream directly to disk via Expo FileSystem using cached signed URL (avoids RN Blob.arrayBuffer bug & JS heap bloat)
+    if (targetLocalUri && !this.client && !storageClientOverride) {
+      try {
+        const FileSystem = require('expo-file-system/legacy');
+        if (
+          FileSystem &&
+          typeof FileSystem.downloadAsync === 'function' &&
+          Boolean(FileSystem.cacheDirectory || FileSystem.documentDirectory)
+        ) {
+          const signed = await this.createSignedUrl(bucket, storagePath);
+          if (signed?.signedUrl) {
+            const dlRes = await FileSystem.downloadAsync(signed.signedUrl, targetLocalUri);
+            if (dlRes && dlRes.status >= 200 && dlRes.status < 300) {
+              const finalUri = dlRes.uri || targetLocalUri;
+              if (typeof FileSystem.getInfoAsync === 'function') {
+                const info = await FileSystem.getInfoAsync(finalUri);
+                if (info?.exists && ((info as any).size ?? 0) > 0) {
+                  return { localUri: finalUri, sizeBytes: (info as any).size };
+                }
+              } else {
+                return { localUri: finalUri, sizeBytes: 0 };
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through to SDK download fallback
+      }
+    }
+
     const client = this.getClient();
     const { data, error } = await client.storage.from(bucket).download(storagePath);
 
@@ -733,38 +763,100 @@ export class SupabaseStorageService implements ISupabaseStorageService {
     const sizeBytes = (data as any).size ?? (data as any).byteLength ?? 0;
     const localUri = targetLocalUri ?? `file:///cache/${storagePath.split('/').pop()}`;
 
+    const encodeBytesToBase64 = (bytes: Uint8Array): string => {
+      let binary = '';
+      const chunkSize = 8192;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunkSize)));
+      }
+      return typeof btoa === 'function' ? btoa(binary) : Buffer.from(binary, 'binary').toString('base64');
+    };
+
+    const extractBase64 = async (payload: any): Promise<string> => {
+      if (typeof payload?.arrayBuffer === 'function') {
+        const ab = await payload.arrayBuffer();
+        return encodeBytesToBase64(new Uint8Array(ab));
+      }
+      if (payload instanceof ArrayBuffer) {
+        return encodeBytesToBase64(new Uint8Array(payload));
+      }
+      if (ArrayBuffer.isView(payload)) {
+        return encodeBytesToBase64(new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength));
+      }
+      // React Native Hermes Blob lacks .arrayBuffer(); read via FileReader.readAsDataURL
+      if (typeof FileReader !== 'undefined' && payload && typeof payload === 'object') {
+        return await new Promise<string>((resolve, reject) => {
+          try {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              const result = typeof reader.result === 'string' ? reader.result : '';
+              const commaIdx = result.indexOf(',');
+              resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+            };
+            reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+            reader.readAsDataURL(payload);
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+      if (typeof payload === 'string' && payload.length > 0) {
+        return typeof btoa === 'function' ? btoa(payload) : Buffer.from(payload, 'utf8').toString('base64');
+      }
+      return '';
+    };
+
     // Persist downloaded binary payload to local target URI if provided
     if (targetLocalUri) {
+      let wroteToDisk = false;
+      let isNativeRuntime = false;
       try {
         const FileSystem = require('expo-file-system/legacy');
-        if (FileSystem && typeof FileSystem.writeAsStringAsync === 'function') {
-          let base64 = '';
-          if (typeof (data as any).arrayBuffer === 'function') {
-            const ab = await (data as any).arrayBuffer();
-            const bytes = new Uint8Array(ab);
-            let binary = '';
-            const chunkSize = 8192;
-            for (let i = 0; i < bytes.length; i += chunkSize) {
-              binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunkSize)));
-            }
-            base64 = typeof btoa === 'function' ? btoa(binary) : Buffer.from(binary, 'binary').toString('base64');
-          }
+        isNativeRuntime = Boolean(
+          FileSystem &&
+            typeof FileSystem.writeAsStringAsync === 'function' &&
+            (FileSystem.cacheDirectory || FileSystem.documentDirectory)
+        );
+        if (isNativeRuntime) {
+          const base64 = await extractBase64(data);
           if (base64) {
             await FileSystem.writeAsStringAsync(targetLocalUri, base64, {
               encoding: FileSystem.EncodingType?.Base64 ?? 'base64',
             });
+            if (typeof FileSystem.getInfoAsync === 'function') {
+              const info = await FileSystem.getInfoAsync(targetLocalUri);
+              wroteToDisk = Boolean(info?.exists && ((info as any).size ?? 0) > 0);
+            } else {
+              wroteToDisk = true;
+            }
           }
         }
       } catch {
+        wroteToDisk = false;
+      }
+
+      if (!wroteToDisk && !isNativeRuntime) {
         // Fallback for Node test environments
         try {
           const fs = require('fs');
+          const pathMod = require('path');
           const cleanPath = targetLocalUri.replace(/^file:\/\//, '');
-          if (typeof (data as any).arrayBuffer === 'function') {
-            const ab = await (data as any).arrayBuffer();
-            fs.writeFileSync(cleanPath, Buffer.from(ab));
+          const base64 = await extractBase64(data);
+          if (base64) {
+            fs.mkdirSync(pathMod.dirname(cleanPath), { recursive: true });
+            fs.writeFileSync(cleanPath, Buffer.from(base64, 'base64'));
+            wroteToDisk = true;
           }
         } catch {}
+      }
+
+      // Never return an unwritten localUri on native devices (prevents poisoning cacheIndex with missing file:// URIs)
+      if (isNativeRuntime && !wroteToDisk) {
+        throw new StorageError(
+          StorageErrorCode.DOWNLOAD_FAILED,
+          `Downloaded '${bucket}/${storagePath}' could not be persisted to '${targetLocalUri}'.`,
+          { provider: 'SUPABASE' }
+        );
       }
     }
 

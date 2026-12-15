@@ -335,7 +335,13 @@ export async function syncReviewsFromSupabase(options?: { force?: boolean }) {
             id, verdict, reviewed_at,
             ppe_review_reasons ( note, unsafe_reasons ( code, label ) )
           ),
-          ppe_images ( side, created_at )
+          ppe_images (
+            id,
+            side,
+            file_id,
+            created_at,
+            files ( provider_file_id, storage_provider )
+          )
         )
       `,
       )
@@ -364,12 +370,35 @@ export async function syncReviewsFromSupabase(options?: { force?: boolean }) {
       let mappedStatus: "waiting" | "reviewed" | "unsafe" = "waiting";
       let isDraft = false;
       const liveWorkerReviews: WorkerReviewVerdict[] = (sub.ppe_worker_instances || []).map((worker: any) => {
-        const newestPhoto = Math.max(0, ...(worker.ppe_images || []).map((image: any) => new Date(image.created_at || 0).getTime()));
+        const images = [...(worker.ppe_images || [])];
+        const newestPhoto = Math.max(0, ...images.map((image: any) => new Date(image.created_at || 0).getTime()));
         const latestReview = [...(worker.ppe_reviews || [])].sort((a: any, b: any) => new Date(b.reviewed_at).getTime() - new Date(a.reviewed_at).getTime())[0];
         const isCurrent = latestReview && new Date(latestReview.reviewed_at).getTime() >= newestPhoto;
         const reasons = isCurrent ? (latestReview.ppe_review_reasons || []).map((reason: any) => reason.unsafe_reasons?.code?.toLowerCase()).filter(Boolean) : [];
         const notes = isCurrent ? (latestReview.ppe_review_reasons || []).map((reason: any) => reason.note).filter(Boolean).join("; ") : undefined;
-        return { sequenceNo: Number(worker.sequence_no), workerName: `Worker ${worker.sequence_no}`, status: isCurrent && latestReview.verdict === "UNSAFE" ? "unsafe" : "safe", unsafeReasons: reasons, otherReasonText: notes, reviewedAt: isCurrent ? new Date(latestReview.reviewed_at).getTime() : undefined };
+        const pickSidePath = (side: "FRONT" | "BACK"): string | null => {
+          const match = images
+            .filter((img: any) => String(img.side || "").toUpperCase() === side)
+            .sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())[0];
+          const rawFile = Array.isArray(match?.files) ? match.files[0] : match?.files;
+          const pid = rawFile?.provider_file_id;
+          return pid && (rawFile?.storage_provider === "SUPABASE" || String(pid).includes("/")) ? String(pid) : null;
+        };
+        const metaWorker = (Array.isArray(meta.workerReviews) ? meta.workerReviews : []).find(
+          (mw: any) => Number(mw.sequenceNo) === Number(worker.sequence_no)
+        );
+        const frontDriveId = pickSidePath("FRONT") || metaWorker?.frontDriveId || null;
+        const backDriveId = pickSidePath("BACK") || metaWorker?.backDriveId || null;
+        return {
+          sequenceNo: Number(worker.sequence_no),
+          workerName: `Worker ${worker.sequence_no}`,
+          status: isCurrent && latestReview.verdict === "UNSAFE" ? "unsafe" : "safe",
+          unsafeReasons: reasons,
+          otherReasonText: notes,
+          frontDriveId,
+          backDriveId,
+          reviewedAt: isCurrent ? new Date(latestReview.reviewed_at).getTime() : undefined,
+        };
       }).filter((worker: any) => worker.reviewedAt !== undefined);
       const currentUnsafe = liveWorkerReviews.some((worker) => worker.status === "unsafe");
       const completeLiveReviews = liveWorkerReviews.length === workerCount;

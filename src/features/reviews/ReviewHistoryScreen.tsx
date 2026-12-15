@@ -29,8 +29,8 @@ import {
   useReviews,
 } from '@/features/reviews/services/reviews.service';
 import { supabase } from '@/services/supabase/client';
-import { getCachedImageUri, getImageUri } from '@/utils/image';
-import { preloadSubmissionSignedUrls } from '@/services/storage/supabase-storage.client';
+import { evictCachedImageSync, getCachedImageUri, invalidateImageCache } from '@/utils/image';
+import { preloadSubmissionMedia } from '@/services/storage/supabase-storage.client';
 
 const reviewerColors = {
   background: '#f9f9ff',
@@ -60,6 +60,12 @@ const reasonIcons: Record<string, { ios: string; android: string; web: string }>
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
+function extractStoragePathFromSignedUrl(uri?: string | null): string | null {
+  if (!uri || (!uri.startsWith('http://') && !uri.startsWith('https://'))) return null;
+  const match = uri.match(/\/object\/(?:sign|public|authenticated)\/(?:evidence|avatars)\/([^?#]+)/);
+  return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
+
 function extractDriveId(fileIdOrUri?: string | null): string | null {
   if (!fileIdOrUri || !fileIdOrUri.trim()) return null;
   const clean = fileIdOrUri.trim();
@@ -78,6 +84,8 @@ function extractDriveId(fileIdOrUri?: string | null): string | null {
   ) {
     return null;
   }
+  const signedPath = extractStoragePathFromSignedUrl(clean);
+  if (signedPath) return signedPath;
   // Only accept Supabase storage paths
   if (
     clean.startsWith('submissions/') ||
@@ -110,7 +118,33 @@ export function HistoryInspectionPhoto({
   workerTitle,
   onPressZoom,
 }: HistoryInspectionPhotoProps) {
-  const initialSource = useMemo(() => {
+  const parsedSubId = Number(String(submissionId || '').replace(/\D/g, ''));
+
+  const initialResolved = useMemo(() => {
+    let targetPath = directDriveId || extractDriveId(fileIdOrUri);
+    if (!targetPath && !isNaN(parsedSubId) && parsedSubId > 0) {
+      try {
+        const { resolveSubmissionWorkerPhotoSync } = require('@/services/storage/supabase-storage.client');
+        targetPath = resolveSubmissionWorkerPhotoSync(parsedSubId, workerSequenceNo || 1, badgeLabel);
+      } catch {}
+    }
+
+    if (targetPath) {
+      try {
+        const { getCachedImageUriSync } = require('@/utils/image');
+        const local = getCachedImageUriSync(targetPath);
+        if (local && (Platform.OS !== 'web' || !local.startsWith('file://'))) {
+          return { source: { uri: local, cacheKey: targetPath }, storagePath: targetPath };
+        }
+        const { getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+        const bucket = targetPath.startsWith('users/') ? 'avatars' : 'evidence';
+        const cachedSigned = getCachedSignedUrl(bucket, targetPath);
+        if (cachedSigned) {
+          return { source: { uri: cachedSigned, cacheKey: targetPath }, storagePath: targetPath };
+        }
+      } catch {}
+    }
+
     if (
       fileIdOrUri &&
       (fileIdOrUri.startsWith('file://') ||
@@ -119,68 +153,67 @@ export function HistoryInspectionPhoto({
         fileIdOrUri.startsWith('http://') ||
         fileIdOrUri.startsWith('https://'))
     ) {
-      return { uri: fileIdOrUri, cacheKey: fileIdOrUri };
+      const stableKey = targetPath || extractStoragePathFromSignedUrl(fileIdOrUri) || fileIdOrUri;
+      return { source: { uri: fileIdOrUri, cacheKey: stableKey }, storagePath: targetPath };
     }
-    const parsedSubId = Number(String(submissionId || '').replace(/\D/g, ''));
-    let targetPath = directDriveId || extractDriveId(fileIdOrUri);
-    if (!targetPath && !isNaN(parsedSubId) && parsedSubId > 0) {
-      try {
-        const { resolveSubmissionWorkerPhotoSync } = require('@/services/storage/supabase-storage.client');
-        targetPath = resolveSubmissionWorkerPhotoSync(parsedSubId, workerSequenceNo || 1, badgeLabel);
-      } catch {}
-    }
-    if (targetPath) {
-      try {
-        const { getCachedImageUriSync } = require('@/utils/image');
-        const local = getCachedImageUriSync(targetPath);
-        if (local && (Platform.OS !== 'web' || !local.startsWith('file://'))) {
-          return { uri: local, cacheKey: targetPath };
-        }
-        const { getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
-        const bucket = targetPath.startsWith('users/') ? 'avatars' : 'evidence';
-        const cachedSigned = getCachedSignedUrl(bucket, targetPath);
-        if (cachedSigned) return { uri: cachedSigned, cacheKey: targetPath };
-      } catch {}
-    }
-    return null;
-  }, [fileIdOrUri, directDriveId, submissionId, workerSequenceNo, badgeLabel]);
 
-  const [photoSource, setPhotoSource] = useState<any>(initialSource);
-  const [isLoading, setIsLoading] = useState(!initialSource);
+    return { source: null, storagePath: targetPath || null };
+  }, [fileIdOrUri, directDriveId, parsedSubId, workerSequenceNo, badgeLabel]);
+
+  const [photoSource, setPhotoSource] = useState<any>(initialResolved.source);
+  const [isLoading, setIsLoading] = useState(!initialResolved.source);
   const [hasError, setHasError] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
   const retryCountRef = useRef(0);
+  const resolvedPathRef = useRef<string | null>(initialResolved.storagePath);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const updatePhotoSource = useCallback((next: any) => {
+    setPhotoSource((prev: any) => {
+      if (prev === next) return prev;
+      if (
+        prev &&
+        next &&
+        typeof prev === 'object' &&
+        typeof next === 'object' &&
+        prev.uri === next.uri &&
+        prev.cacheKey === next.cacheKey
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const photoIdentityKey = `${parsedSubId || submissionId || ''}:${workerSequenceNo}:${badgeLabel}:${directDriveId || ''}:${fileIdOrUri || ''}`;
+  const lastIdentityKeyRef = useRef(photoIdentityKey);
 
   useEffect(() => {
     let isCancelled = false;
-    if (!initialSource) {
+    const identityChanged = lastIdentityKeyRef.current !== photoIdentityKey;
+    if (identityChanged) {
+      lastIdentityKeyRef.current = photoIdentityKey;
+      retryCountRef.current = 0;
+      resolvedPathRef.current = initialResolved.storagePath;
+      updatePhotoSource(initialResolved.source);
+      setIsLoading(!initialResolved.source);
+    } else if (!photoSource && !initialResolved.source) {
       setIsLoading(true);
     }
     setHasError(false);
 
     async function resolveSource() {
-      // 1. Direct local file URI or already resolved HTTP signed URL
-      if (
-        fileIdOrUri &&
-        (fileIdOrUri.startsWith('file://') ||
-          fileIdOrUri.startsWith('ph://') ||
-          fileIdOrUri.startsWith('content://') ||
-          fileIdOrUri.startsWith('http://') ||
-          fileIdOrUri.startsWith('https://'))
-      ) {
-        if (!isCancelled) {
-          setPhotoSource({ uri: fileIdOrUri, cacheKey: fileIdOrUri });
-          setIsLoading(false);
-        }
-        return;
-      }
-
-      // 2. Resolve Drive File ID
+      // 1. Resolve canonical Supabase storage path first whenever available
       let resolvedDriveId = directDriveId || extractDriveId(fileIdOrUri);
-
-      // If no drive ID from URL and submissionId is a database numeric ID, fetch from Supabase (memoized)
-      const parsedSubId = Number(String(submissionId || '').replace(/\D/g, ''));
       let resolvedFileProvider: string | null = null;
+
       if (!resolvedDriveId && !isNaN(parsedSubId) && parsedSubId > 0) {
         try {
           const { resolveSubmissionWorkerPhoto } = require('@/services/storage/supabase-storage.client');
@@ -194,28 +227,16 @@ export function HistoryInspectionPhoto({
         }
       }
 
-      if (resolvedDriveId) {
-        // If already a full URL, use it directly
-        if (resolvedDriveId.startsWith('http://') || resolvedDriveId.startsWith('https://')) {
-          if (!isCancelled) {
-            setPhotoSource({ uri: resolvedDriveId, cacheKey: resolvedDriveId });
-            setIsLoading(false);
-          }
-          return;
-        }
+      if (resolvedDriveId && !resolvedDriveId.startsWith('http://') && !resolvedDriveId.startsWith('https://')) {
+        resolvedPathRef.current = resolvedDriveId;
+      }
 
-        // On native platforms, check disk cache first (file:// first for 0ms offline hit)
+      // 2. If we have a canonical Supabase storage path, prefer verified local disk file -> cached/fresh signed URL
+      if (resolvedDriveId && !resolvedDriveId.startsWith('http://') && !resolvedDriveId.startsWith('https://')) {
         if (Platform.OS !== 'web') {
-          const { getCachedImageUriSync } = require('@/utils/image');
-          const localSync = getCachedImageUriSync(resolvedDriveId);
-          if (localSync && !isCancelled) {
-            setPhotoSource({ uri: localSync, cacheKey: resolvedDriveId });
-            setIsLoading(false);
-            return;
-          }
           const cached = await getCachedImageUri(resolvedDriveId).catch(() => null);
           if (cached && !isCancelled) {
-            setPhotoSource({ uri: cached, cacheKey: resolvedDriveId });
+            updatePhotoSource({ uri: cached, cacheKey: resolvedDriveId });
             setIsLoading(false);
             return;
           }
@@ -225,7 +246,7 @@ export function HistoryInspectionPhoto({
           resolvedFileProvider === 'SUPABASE' ||
           resolvedDriveId.startsWith('submissions/') ||
           resolvedDriveId.startsWith('users/') ||
-          (resolvedDriveId.includes('/') && !resolvedDriveId.startsWith('http://') && !resolvedDriveId.startsWith('https://'));
+          resolvedDriveId.includes('/');
 
         if (isSupabase) {
           try {
@@ -233,14 +254,14 @@ export function HistoryInspectionPhoto({
             const bucket = resolvedDriveId.startsWith('users/') ? 'avatars' : 'evidence';
             const cachedSigned = getCachedSignedUrl(bucket, resolvedDriveId);
             if (cachedSigned && !isCancelled) {
-              setPhotoSource({ uri: cachedSigned, cacheKey: resolvedDriveId });
+              updatePhotoSource({ uri: cachedSigned, cacheKey: resolvedDriveId });
               setIsLoading(false);
               return;
             }
             const signedRes = await supabaseStorageService.createSignedUrl(bucket, resolvedDriveId, 86400);
             const urlStr = typeof signedRes === 'string' ? signedRes : signedRes?.signedUrl;
             if (urlStr && typeof urlStr === 'string' && urlStr.startsWith('http') && !isCancelled) {
-              setPhotoSource({ uri: urlStr, cacheKey: resolvedDriveId });
+              updatePhotoSource({ uri: urlStr, cacheKey: resolvedDriveId });
               setIsLoading(false);
               Image.prefetch(urlStr, 'memory-disk').catch(() => {});
               return;
@@ -249,35 +270,128 @@ export function HistoryInspectionPhoto({
             console.warn('[ReviewHistory] Error creating signed URL for:', resolvedDriveId, supErr);
           }
         }
-
-        // All Google Drive photos are completely removed
-        if (!isCancelled) {
-          setPhotoSource(null);
-          setIsLoading(false);
-        }
-        return;
       }
 
-      // Fallback for sample/mock reviews
+      // 3. Direct local file URI or already resolved HTTP signed URL fallback
+      if (
+        fileIdOrUri &&
+        (fileIdOrUri.startsWith('file://') ||
+          fileIdOrUri.startsWith('ph://') ||
+          fileIdOrUri.startsWith('content://') ||
+          fileIdOrUri.startsWith('http://') ||
+          fileIdOrUri.startsWith('https://'))
+      ) {
+        if (fileIdOrUri.startsWith('file://') && Platform.OS !== 'web') {
+          const verifiedLocal = await getCachedImageUri(fileIdOrUri).catch(() => null);
+          if (!verifiedLocal) {
+            evictCachedImageSync(fileIdOrUri);
+            if (resolvedPathRef.current) evictCachedImageSync(resolvedPathRef.current);
+          } else if (!isCancelled) {
+            updatePhotoSource({ uri: verifiedLocal, cacheKey: resolvedPathRef.current || verifiedLocal });
+            setIsLoading(false);
+            return;
+          }
+        } else if (!isCancelled) {
+          const stableKey = resolvedPathRef.current || extractStoragePathFromSignedUrl(fileIdOrUri) || fileIdOrUri;
+          updatePhotoSource({ uri: fileIdOrUri, cacheKey: stableKey });
+          setIsLoading(false);
+          return;
+        }
+      }
+
+      // 4. Fallback for sample/mock reviews
       if (!isCancelled) {
         if (!isNaN(parsedSubId) && parsedSubId > 0) {
-          setPhotoSource(null);
+          updatePhotoSource(null);
           setIsLoading(false);
         } else {
-          setPhotoSource(fallbackAsset);
+          updatePhotoSource(fallbackAsset);
           setIsLoading(false);
         }
       }
     }
 
-    resolveSource();
+    void resolveSource();
 
     return () => {
       isCancelled = true;
     };
-  }, [fileIdOrUri, directDriveId, submissionId, workerSequenceNo, badgeLabel, fallbackAsset, retryTick, initialSource]);
+  }, [photoIdentityKey, fileIdOrUri, directDriveId, parsedSubId, workerSequenceNo, badgeLabel, fallbackAsset, retryTick, initialResolved, updatePhotoSource]);
 
   const handleError = () => {
+    const currentUri = typeof photoSource === 'object' ? photoSource?.uri : undefined;
+    const storagePath = resolvedPathRef.current;
+
+    // Self-heal 1: If a local file:// cache entry was purged or unreadable, evict it and switch immediately to signed URL
+    if (currentUri && typeof currentUri === 'string' && currentUri.startsWith('file://')) {
+      evictCachedImageSync(currentUri);
+      if (storagePath) {
+        evictCachedImageSync(storagePath);
+        void invalidateImageCache(storagePath).catch(() => {});
+        try {
+          const { supabaseStorageService, getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+          const bucket = storagePath.startsWith('users/') ? 'avatars' : 'evidence';
+          const cachedSigned = getCachedSignedUrl(bucket, storagePath);
+          if (cachedSigned) {
+            updatePhotoSource({ uri: cachedSigned, cacheKey: storagePath });
+            setHasError(false);
+            return;
+          }
+          setIsLoading(true);
+          supabaseStorageService
+            .createSignedUrl(bucket, storagePath, 86400)
+            .then((res: any) => {
+              const urlStr = typeof res === 'string' ? res : res?.signedUrl;
+              if (isMountedRef.current && urlStr && urlStr.startsWith('http')) {
+                updatePhotoSource({ uri: urlStr, cacheKey: storagePath });
+                setHasError(false);
+                setIsLoading(false);
+              } else if (isMountedRef.current) {
+                setIsLoading(false);
+                setHasError(true);
+              }
+            })
+            .catch(() => {
+              if (isMountedRef.current) {
+                setIsLoading(false);
+                setHasError(true);
+              }
+            });
+          return;
+        } catch {}
+      }
+    }
+
+    // Self-heal 2: Retry once with a force-refreshed signed URL if token expired or network hiccuped
+    if (storagePath && retryCountRef.current < 1) {
+      retryCountRef.current += 1;
+      try {
+        const { supabaseStorageService } = require('@/services/storage/supabase-storage.client');
+        const bucket = storagePath.startsWith('users/') ? 'avatars' : 'evidence';
+        setIsLoading(true);
+        supabaseStorageService
+          .createSignedUrl(bucket, storagePath, 86400, { forceRefresh: true })
+          .then((res: any) => {
+            const urlStr = typeof res === 'string' ? res : res?.signedUrl;
+            if (isMountedRef.current && urlStr && urlStr.startsWith('http')) {
+              updatePhotoSource({ uri: urlStr, cacheKey: storagePath });
+              setHasError(false);
+              setIsLoading(false);
+            } else if (isMountedRef.current) {
+              setIsLoading(false);
+              setHasError(true);
+            }
+          })
+          .catch(() => {
+            if (isMountedRef.current) {
+              setIsLoading(false);
+              setHasError(true);
+            }
+          });
+        return;
+      } catch {}
+    }
+
     setIsLoading(false);
     setHasError(true);
   };
@@ -289,6 +403,7 @@ export function HistoryInspectionPhoto({
       disabled={!photoSource && !hasError}
       onPress={() => {
         if (hasError) {
+          retryCountRef.current = 0;
           setHasError(false);
           setIsLoading(true);
           setRetryTick((c) => c + 1);
@@ -308,10 +423,10 @@ export function HistoryInspectionPhoto({
           cachePolicy="memory-disk"
           contentFit="cover"
           onError={handleError}
+          onLoad={() => setIsLoading(false)}
           onLoadEnd={() => setIsLoading(false)}
-          onLoadStart={() => setIsLoading(true)}
           priority="high"
-          recyclingKey={photoSource?.cacheKey || undefined}
+          recyclingKey={photoSource?.cacheKey || photoSource?.uri || undefined}
           source={photoSource}
           style={detailsStyles.photoImg}
           transition={150}
@@ -380,18 +495,32 @@ export function ReviewHistoryScreen() {
     }
   }, [params.tab]);
   const [selectedUnsafeItem, setSelectedUnsafeItem] = useState<ReviewItem | null>(null);
+  const hasAutoOpenedRef = useRef<string | null>(null);
+  const modalGenRef = useRef(0);
 
   // Auto-open specific review item if submissionId is passed
   useEffect(() => {
-    if (params.submissionId) {
+    if (params.submissionId && hasAutoOpenedRef.current !== String(params.submissionId)) {
       const match = [...safeReviews, ...unsafeReviews].find(
         (r) => String(r.id) === String(params.submissionId)
       );
       if (match) {
+        hasAutoOpenedRef.current = String(params.submissionId);
         openUnsafeModal(match);
       }
     }
   }, [params.submissionId, safeReviews, unsafeReviews]);
+
+  // Keep open modal item synced when Supabase review records refresh in background
+  useEffect(() => {
+    if (!selectedUnsafeItem) return;
+    const latest = [...safeReviews, ...unsafeReviews].find(
+      (r) => String(r.id) === String(selectedUnsafeItem.id)
+    );
+    if (latest && latest !== selectedUnsafeItem) {
+      setSelectedUnsafeItem(latest);
+    }
+  }, [safeReviews, unsafeReviews, selectedUnsafeItem]);
 
   const translateY = useRef(new Animated.Value(0)).current;
 
@@ -425,12 +554,18 @@ export function ReviewHistoryScreen() {
   }
 
   function closeModal() {
+    const closeGen = ++modalGenRef.current;
+    if (params.submissionId) {
+      router.setParams({ submissionId: '' });
+    }
     Animated.timing(translateY, {
       toValue: 600,
       duration: 180,
       useNativeDriver: true,
-    }).start(() => {
-      setSelectedUnsafeItem(null);
+    }).start(({ finished }) => {
+      if (finished && modalGenRef.current === closeGen) {
+        setSelectedUnsafeItem(null);
+      }
     });
   }
 
@@ -464,10 +599,12 @@ export function ReviewHistoryScreen() {
   ).current;
 
   function openUnsafeModal(item: ReviewItem) {
+    modalGenRef.current += 1;
+    translateY.stopAnimation();
     translateY.setValue(0);
     setSelectedUnsafeItem(item);
     if (item.id) {
-      preloadSubmissionSignedUrls(item.id).catch(() => {});
+      preloadSubmissionMedia(item.id).catch(() => {});
     }
   }
 

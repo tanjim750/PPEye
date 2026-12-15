@@ -56,7 +56,7 @@ export function ReviewQueueScreen() {
 
   const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
-    await syncReviewsFromSupabase();
+    await syncReviewsFromSupabase({ force: true });
     setIsRefreshing(false);
   }, [syncReviewsFromSupabase]);
 

@@ -162,7 +162,9 @@ let workerChecksDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 function debouncedSyncWorkerChecks() {
   if (workerChecksDebounceTimer) clearTimeout(workerChecksDebounceTimer);
   workerChecksDebounceTimer = setTimeout(() => {
-    syncWorkerChecksWhileFocused();
+    if (canSyncWorkerChecksWhileFocused()) {
+      void syncWorkerChecksFromSupabase({ force: true });
+    }
   }, 400);
 }
 
@@ -798,14 +800,16 @@ export async function syncWorkerChecksFromSupabase(options?: { force?: boolean }
 
           let frontUri: string | null = null;
           let backUri: string | null = null;
-          const { supabaseStorageService } = require('@/services/storage/supabase-storage.client');
-          const { Image } = require('expo-image');
+          const { getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
           const { getCachedImageUriSync } = require('@/utils/image');
 
           if (frontFileId && (frontStorageProvider === 'SUPABASE' || frontFileId.includes('/'))) {
             const localCached = getCachedImageUriSync(frontFileId);
             if (localCached && (Platform.OS !== 'web' || !localCached.startsWith('file://'))) {
               frontUri = localCached;
+            } else {
+              const bucket = frontFileId.startsWith('users/') ? 'avatars' : 'evidence';
+              frontUri = getCachedSignedUrl(bucket, frontFileId);
             }
           }
 
@@ -813,6 +817,9 @@ export async function syncWorkerChecksFromSupabase(options?: { force?: boolean }
             const localCached = getCachedImageUriSync(backFileId);
             if (localCached && (Platform.OS !== 'web' || !localCached.startsWith('file://'))) {
               backUri = localCached;
+            } else {
+              const bucket = backFileId.startsWith('users/') ? 'avatars' : 'evidence';
+              backUri = getCachedSignedUrl(bucket, backFileId);
             }
           }
 
@@ -885,7 +892,9 @@ export async function syncWorkerChecksFromSupabase(options?: { force?: boolean }
                 }
                 if (fId) {
                   const { getCachedImageUriSync } = require("@/utils/image");
-                  imgUrl = getCachedImageUriSync(fId) ?? undefined;
+                  const { getCachedSignedUrl } = require("@/services/storage/supabase-storage.client");
+                  const bucket = fId.startsWith("users/") ? "avatars" : "evidence";
+                  imgUrl = getCachedImageUriSync(fId) ?? getCachedSignedUrl(bucket, fId) ?? undefined;
                 }
               }
             }

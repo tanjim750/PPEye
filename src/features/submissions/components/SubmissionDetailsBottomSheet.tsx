@@ -22,7 +22,7 @@ import {
 } from '@/features/submissions/services/workerChecks.service';
 import { HistoryInspectionPhoto } from '@/features/reviews/ReviewHistoryScreen';
 import { FullscreenImageViewer } from '@/components/common/FullscreenImageViewer';
-import { preloadSubmissionSignedUrls } from '@/services/storage/supabase-storage.client';
+import { preloadSubmissionMedia } from '@/services/storage/supabase-storage.client';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -91,7 +91,7 @@ export function SubmissionDetailsBottomSheet({
   // On opening submission: preload & reuse 1-day signed URLs for all images in submission
   useEffect(() => {
     if (visible && item?.submissionId) {
-      preloadSubmissionSignedUrls(item.submissionId).catch(() => {});
+      preloadSubmissionMedia(item.submissionId).catch(() => {});
     }
   }, [visible, item?.submissionId]);
 

@@ -231,8 +231,8 @@ export function FullscreenImageViewer({
                 setIsLoading(false);
                 setHasError(true);
               }}
+              onLoad={() => setIsLoading(false)}
               onLoadEnd={() => setIsLoading(false)}
-              onLoadStart={() => setIsLoading(true)}
               source={imageSource}
               style={styles.image}
             />

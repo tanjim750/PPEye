@@ -22,11 +22,13 @@ import {
   computeTargetDimensions,
   DEFAULT_UPLOAD_JPEG_QUALITY,
   DEFAULT_UPLOAD_MAX_LONG_EDGE,
+  evictCachedImageSync,
   generateOtherFileName,
   generatePPEFileName,
   generateProfileFileName,
   generateUniqueFileName,
   getCachedImageUri,
+  getCachedImageUriSync,
   getCacheStats,
   getFileExtension,
   getImageExtension,
@@ -679,6 +681,45 @@ export async function runImageTests(): Promise<{ passed: number; failed: number;
 
     assert(uriA === uriB && uriB === uriC, 'All concurrent callers receive identical local URI');
     assert(downloadCount === 1, `Expected 1 network download for 3 concurrent requests, got ${downloadCount}`);
+  });
+
+  await test('evictCachedImageSync clears stale cacheIndex entries by key or localUri and getImageUri never indexes missing disk files', async () => {
+    mockFS.reset();
+    setCacheFileSystemMock(mockFS);
+    setCustomImageDownloader(null);
+    await clearImageCache();
+
+    const sourceUri = 'file:///camera/valid_review_pic.jpg';
+    mockFS.setFile(sourceUri, 2048);
+    const cachedPath = await cacheImage('submissions/99/workers/1_front.jpg', sourceUri);
+    assert(getCachedImageUriSync('submissions/99/workers/1_front.jpg') === cachedPath, 'Sync cache hit matches');
+
+    // Evict by localUri (e.g. Image onError self-healing when OS purges tmp cache)
+    evictCachedImageSync(cachedPath);
+    assert(getCachedImageUriSync('submissions/99/workers/1_front.jpg') === null, 'Sync cache must be evicted immediately');
+
+    // Simulate RN Blob without .arrayBuffer() where download returns without writing to mockFS
+    const { setSupabaseStorageClientOverride } = require('../../services/storage/supabase-storage.client');
+    setSupabaseStorageClientOverride({
+      storage: {
+        from: () => ({
+          download: async () => ({ data: { size: 1024 }, error: null }),
+        }),
+      },
+    });
+    try {
+      await assertAsyncThrows(
+        () => getImageUri('submissions/99/workers/ghost_back.jpg', { storageProvider: 'SUPABASE' }),
+        StorageErrorCode.DOWNLOAD_FAILED,
+        'Unwritten disk download must fail instead of poisoning cacheIndex'
+      );
+      assert(
+        getCachedImageUriSync('submissions/99/workers/ghost_back.jpg') === null,
+        'cacheIndex must NEVER store unwritten file:// paths'
+      );
+    } finally {
+      setSupabaseStorageClientOverride(null);
+    }
   });
 
   // Clean up test mocks so subsequent test suites in the same process are unaffected

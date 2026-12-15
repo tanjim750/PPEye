@@ -43,7 +43,7 @@ import {
   preloadSubmissionSignedUrls,
   supabaseStorageService,
 } from '@/services/storage/supabase-storage.client';
-import { getCachedImageUriSync } from '@/utils/image';
+import { evictCachedImageSync, getCachedImageUriSync, invalidateImageCache } from '@/utils/image';
 
 
 
@@ -461,6 +461,24 @@ export function SubmissionDetailsActionRequiredScreen() {
                   <Image
                     cachePolicy="memory-disk"
                     contentFit="cover"
+                    onError={() => {
+                      if (frontPhotoUri.startsWith('file://')) {
+                        evictCachedImageSync(frontPhotoUri);
+                        if (rawFront) {
+                          evictCachedImageSync(rawFront);
+                          void invalidateImageCache(rawFront).catch(() => {});
+                          const signed = getCachedSignedUrl('evidence', rawFront);
+                          if (signed) {
+                            setFrontSignedUrl(signed);
+                          } else {
+                            supabaseStorageService
+                              .createSignedUrl('evidence', rawFront, 86400)
+                              .then((res) => res.signedUrl && setFrontSignedUrl(res.signedUrl))
+                              .catch(() => {});
+                          }
+                        }
+                      }
+                    }}
                     priority="high"
                     recyclingKey={rawFront || frontPhotoUri}
                     source={{ uri: frontPhotoUri, cacheKey: rawFront || undefined }}
@@ -504,6 +522,24 @@ export function SubmissionDetailsActionRequiredScreen() {
                   <Image
                     cachePolicy="memory-disk"
                     contentFit="cover"
+                    onError={() => {
+                      if (backPhotoUri.startsWith('file://')) {
+                        evictCachedImageSync(backPhotoUri);
+                        if (rawBack) {
+                          evictCachedImageSync(rawBack);
+                          void invalidateImageCache(rawBack).catch(() => {});
+                          const signed = getCachedSignedUrl('evidence', rawBack);
+                          if (signed) {
+                            setBackSignedUrl(signed);
+                          } else {
+                            supabaseStorageService
+                              .createSignedUrl('evidence', rawBack, 86400)
+                              .then((res) => res.signedUrl && setBackSignedUrl(res.signedUrl))
+                              .catch(() => {});
+                          }
+                        }
+                      }
+                    }}
                     priority="high"
                     recyclingKey={rawBack || backPhotoUri}
                     source={{ uri: backPhotoUri, cacheKey: rawBack || undefined }}

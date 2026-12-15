@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Image, ImageSource } from 'expo-image';
 import { useFocusEffect, useSegments } from 'expo-router';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -65,13 +65,30 @@ function getBdtTimeOfDayKey(): 'morning' | 'afternoon' | 'evening' {
 }
 
 function getInitialVendorThumb(check: WorkerCheck): { uri: string; cacheKey?: string } | null {
+  const knownPath =
+    check.workerReviews?.find((w) => w.frontDriveId)?.frontDriveId ||
+    check.workerReviews?.find((w) => w.backDriveId)?.backDriveId ||
+    null;
+
+  if (knownPath) {
+    try {
+      const { getCachedImageUriSync } = require('@/utils/image');
+      const local = getCachedImageUriSync(knownPath);
+      if (local) return { uri: local, cacheKey: knownPath };
+      const { getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+      const bucket = knownPath.startsWith('users/') ? 'avatars' : 'evidence';
+      const signed = getCachedSignedUrl(bucket, knownPath);
+      if (signed) return { uri: signed, cacheKey: knownPath };
+    } catch {}
+  }
+
   const directUri = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
-  if (directUri) return { uri: directUri };
+  if (directUri) return { uri: directUri, cacheKey: knownPath || undefined };
 
   const subId = check.submissionId || Number(String(check.id).replace(/\D/g, ''));
   if (subId && !isNaN(subId)) {
     try {
-      const { getPreloadedSubmissionMediaSync } = require('@/services/storage/supabase-storage.client');
+      const { getPreloadedSubmissionMediaSync, getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
       const { getCachedImageUriSync } = require('@/utils/image');
       const bundle = getPreloadedSubmissionMediaSync(subId);
       if (bundle && bundle.workers.length > 0) {
@@ -79,7 +96,8 @@ function getInitialVendorThumb(check: WorkerCheck): { uri: string; cacheKey?: st
         if (p) {
           const local = getCachedImageUriSync(p);
           if (local) return { uri: local, cacheKey: p };
-          if (bundle.signedUrls[p]) return { uri: bundle.signedUrls[p], cacheKey: p };
+          const signed = bundle.signedUrls[p] || getCachedSignedUrl('evidence', p);
+          if (signed) return { uri: signed, cacheKey: p };
         }
       }
     } catch {}
@@ -90,30 +108,49 @@ function getInitialVendorThumb(check: WorkerCheck): { uri: string; cacheKey?: st
 const VendorCheckThumbnail = memo(function VendorCheckThumbnail({ check }: { check: WorkerCheck }) {
   const initial = useMemo(() => getInitialVendorThumb(check), [check.id, check.submissionId, check.image?.uri]);
   const [sourceData, setSourceData] = useState<{ uri: string; cacheKey?: string } | null>(initial);
+  const [retryTick, setRetryTick] = useState(0);
+  const pathRef = useRef<string | null>(initial?.cacheKey || null);
+
+  const setSourceDataSafe = useCallback((next: { uri: string; cacheKey?: string } | null) => {
+    setSourceData((prev) => {
+      if (prev?.uri === next?.uri && prev?.cacheKey === next?.cacheKey) return prev;
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
-    const currentDirect = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
-    if (currentDirect) {
-      setSourceData({ uri: currentDirect });
-      return;
-    }
     let isCancelled = false;
     async function resolveThumb() {
+      const knownPath =
+        check.workerReviews?.find((w) => w.frontDriveId)?.frontDriveId ||
+        check.workerReviews?.find((w) => w.backDriveId)?.backDriveId ||
+        null;
+
+      const currentDirect = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
+      if (currentDirect && !currentDirect.startsWith('file://')) {
+        if (knownPath) pathRef.current = knownPath;
+        setSourceDataSafe({ uri: currentDirect, cacheKey: knownPath || undefined });
+        return;
+      }
+
       const subId = check.submissionId || Number(String(check.id).replace(/\D/g, ''));
       if (subId && !isNaN(subId)) {
         try {
           const { getSubmissionWorkerPhotos, supabaseStorageService } = require('@/services/storage/supabase-storage.client');
-          const photosMap: Map<string, string> = await getSubmissionWorkerPhotos(subId);
-          let photoPath: string | null = null;
-          if (photosMap && photosMap.size > 0) {
-            const first = Array.from(photosMap.values())[0];
-            photoPath = typeof first === 'string' ? first : null;
+          let photoPath: string | null = knownPath;
+          if (!photoPath) {
+            const photosMap: Map<string, string> = await getSubmissionWorkerPhotos(subId);
+            if (photosMap && photosMap.size > 0) {
+              const first = Array.from(photosMap.values())[0];
+              photoPath = typeof first === 'string' ? first : null;
+            }
           }
           if (photoPath && !isCancelled) {
-            const { getCachedImageUriSync } = require('@/utils/image');
-            const localCached = getCachedImageUriSync(photoPath);
-            if (localCached) {
-              setSourceData({ uri: localCached, cacheKey: photoPath });
+            pathRef.current = photoPath;
+            const { getCachedImageUri } = require('@/utils/image');
+            const localCached = await getCachedImageUri(photoPath).catch(() => null);
+            if (localCached && !isCancelled) {
+              setSourceDataSafe({ uri: localCached, cacheKey: photoPath });
               check.image = { uri: localCached };
               return;
             }
@@ -121,24 +158,44 @@ const VendorCheckThumbnail = memo(function VendorCheckThumbnail({ check }: { che
             const signedRes = await supabaseStorageService.createSignedUrl(bucket, photoPath, 86400 * 7);
             const urlStr = typeof signedRes === 'string' ? signedRes : signedRes?.signedUrl;
             if (urlStr && typeof urlStr === 'string' && urlStr.startsWith('http') && !isCancelled) {
-              setSourceData({ uri: urlStr, cacheKey: photoPath });
+              setSourceDataSafe({ uri: urlStr, cacheKey: photoPath });
               check.image = { uri: urlStr };
+              return;
             }
           }
         } catch {}
+      }
+
+      if (currentDirect && !isCancelled) {
+        setSourceDataSafe({ uri: currentDirect, cacheKey: knownPath || undefined });
       }
     }
     void resolveThumb();
     return () => {
       isCancelled = true;
     };
-  }, [check.image?.uri, check.id, check.submissionId]);
+  }, [check.image?.uri, check.id, check.submissionId, retryTick, setSourceDataSafe]);
 
   if (sourceData?.uri) {
     return (
       <Image
         cachePolicy="memory-disk"
         contentFit="cover"
+        onError={() => {
+          if (sourceData.uri.startsWith('file://')) {
+            try {
+              const { evictCachedImageSync, invalidateImageCache } = require('@/utils/image');
+              evictCachedImageSync(sourceData.uri);
+              if (pathRef.current) {
+                evictCachedImageSync(pathRef.current);
+                void invalidateImageCache(pathRef.current).catch(() => {});
+              }
+            } catch {}
+            check.image = undefined;
+            setSourceDataSafe(null);
+            setRetryTick((c) => c + 1);
+          }
+        }}
         priority="high"
         recyclingKey={sourceData.cacheKey || sourceData.uri}
         source={{ uri: sourceData.uri, cacheKey: sourceData.cacheKey }}
@@ -202,6 +259,14 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
   const [selectedVendorCheck, setSelectedVendorCheck] = useState<WorkerCheck | null>(null);
   const [isVendorDetailsModalVisible, setIsVendorDetailsModalVisible] = useState(false);
 
+  useEffect(() => {
+    if (!selectedVendorCheck) return;
+    const latest = vendorRecentChecks.find((c) => c.id === selectedVendorCheck.id);
+    if (latest && latest !== selectedVendorCheck) {
+      setSelectedVendorCheck(latest);
+    }
+  }, [vendorRecentChecks, selectedVendorCheck]);
+
   const handleVendorFixAndResubmit = useCallback((item: WorkerCheck) => {
     setIsVendorDetailsModalVisible(false);
     setSelectedVendorCheck(null);
@@ -243,7 +308,7 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
 
   const handleReviewerRefresh = useCallback(async () => {
     setIsRefreshingReviewer(true);
-    await syncReviewsFromSupabase();
+    await syncReviewsFromSupabase({ force: true });
     setIsRefreshingReviewer(false);
   }, [syncReviewsFromSupabase]);
 
