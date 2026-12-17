@@ -22,11 +22,13 @@ import {
   computeTargetDimensions,
   DEFAULT_UPLOAD_JPEG_QUALITY,
   DEFAULT_UPLOAD_MAX_LONG_EDGE,
+  evictCachedImageSync,
   generateOtherFileName,
   generatePPEFileName,
   generateProfileFileName,
   generateUniqueFileName,
   getCachedImageUri,
+  getCachedImageUriSync,
   getCacheStats,
   getFileExtension,
   getImageExtension,
@@ -573,11 +575,11 @@ export async function runImageTests(): Promise<{ passed: number; failed: number;
   // =========================================================================
   console.log('\n• Suite: Pre-Upload Compression & Retry Idempotency');
 
-  await test('computeTargetDimensions scales 12MP photos down to 1920px long edge while preserving aspect ratio', () => {
+  await test('computeTargetDimensions scales 12MP photos down to 2560px long edge while preserving aspect ratio', () => {
     const portrait = computeTargetDimensions(3024, 4032, DEFAULT_UPLOAD_MAX_LONG_EDGE);
     assert(portrait.needsResize === true, '12MP portrait should need resize');
-    assert(portrait.height === 1920, `Expected height 1920, got ${portrait.height}`);
-    assert(portrait.width === 1440, `Expected width 1440, got ${portrait.width}`);
+    assert(portrait.height === 2560, `Expected height 2560, got ${portrait.height}`);
+    assert(portrait.width === 1920, `Expected width 1920, got ${portrait.width}`);
 
     const small = computeTargetDimensions(1200, 1600, DEFAULT_UPLOAD_MAX_LONG_EDGE);
     assert(small.needsResize === false, '1600px long edge should not be upscaled');
@@ -679,6 +681,45 @@ export async function runImageTests(): Promise<{ passed: number; failed: number;
 
     assert(uriA === uriB && uriB === uriC, 'All concurrent callers receive identical local URI');
     assert(downloadCount === 1, `Expected 1 network download for 3 concurrent requests, got ${downloadCount}`);
+  });
+
+  await test('evictCachedImageSync clears stale cacheIndex entries by key or localUri and getImageUri never indexes missing disk files', async () => {
+    mockFS.reset();
+    setCacheFileSystemMock(mockFS);
+    setCustomImageDownloader(null);
+    await clearImageCache();
+
+    const sourceUri = 'file:///camera/valid_review_pic.jpg';
+    mockFS.setFile(sourceUri, 2048);
+    const cachedPath = await cacheImage('submissions/99/workers/1_front.jpg', sourceUri);
+    assert(getCachedImageUriSync('submissions/99/workers/1_front.jpg') === cachedPath, 'Sync cache hit matches');
+
+    // Evict by localUri (e.g. Image onError self-healing when OS purges tmp cache)
+    evictCachedImageSync(cachedPath);
+    assert(getCachedImageUriSync('submissions/99/workers/1_front.jpg') === null, 'Sync cache must be evicted immediately');
+
+    // Simulate RN Blob without .arrayBuffer() where download returns without writing to mockFS
+    const { setSupabaseStorageClientOverride } = require('../../services/storage/supabase-storage.client');
+    setSupabaseStorageClientOverride({
+      storage: {
+        from: () => ({
+          download: async () => ({ data: { size: 1024 }, error: null }),
+        }),
+      },
+    });
+    try {
+      await assertAsyncThrows(
+        () => getImageUri('submissions/99/workers/ghost_back.jpg', { storageProvider: 'SUPABASE' }),
+        StorageErrorCode.DOWNLOAD_FAILED,
+        'Unwritten disk download must fail instead of poisoning cacheIndex'
+      );
+      assert(
+        getCachedImageUriSync('submissions/99/workers/ghost_back.jpg') === null,
+        'cacheIndex must NEVER store unwritten file:// paths'
+      );
+    } finally {
+      setSupabaseStorageClientOverride(null);
+    }
   });
 
   // Clean up test mocks so subsequent test suites in the same process are unaffected

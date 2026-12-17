@@ -1,6 +1,6 @@
 import { Href, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Image } from 'expo-image';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
@@ -43,59 +43,149 @@ const reasonIcons: Record<string, { ios: string; android: string; web: string }>
   shoes: { ios: 'shoeprints.fill', android: 'directions_walk', web: 'directions_walk' },
 };
 
-function HistoryCheckThumbnail({ check }: { check: WorkerCheck }) {
+function getInitialHistoryThumb(check: WorkerCheck): { uri: string; cacheKey?: string } | null {
+  const knownPath =
+    check.workerReviews?.find((w) => w.frontDriveId)?.frontDriveId ||
+    check.workerReviews?.find((w) => w.backDriveId)?.backDriveId ||
+    null;
+
+  if (knownPath) {
+    try {
+      const { getCachedImageUriSync } = require('@/utils/image');
+      const local = getCachedImageUriSync(knownPath);
+      if (local && (Platform.OS !== 'web' || !local.startsWith('file://'))) {
+        return { uri: local, cacheKey: knownPath };
+      }
+      const { getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+      const bucket = knownPath.startsWith('users/') ? 'avatars' : 'evidence';
+      const signed = getCachedSignedUrl(bucket, knownPath);
+      if (signed) return { uri: signed, cacheKey: knownPath };
+    } catch {}
+  }
+
   const directUri = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
-  const [sourceUri, setSourceUri] = useState<string | null>(directUri);
+  if (directUri) return { uri: directUri, cacheKey: knownPath || undefined };
+
+  const subId = check.submissionId || Number(String(check.id).replace(/\D/g, ''));
+  if (subId && !isNaN(subId)) {
+    try {
+      const { getPreloadedSubmissionMediaSync, getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+      const { getCachedImageUriSync } = require('@/utils/image');
+      const bundle = getPreloadedSubmissionMediaSync(subId);
+      if (bundle && bundle.workers.length > 0) {
+        const p = bundle.workers[0]?.frontPath || bundle.workers[0]?.backPath;
+        if (p) {
+          const local = getCachedImageUriSync(p);
+          if (local && (Platform.OS !== 'web' || !local.startsWith('file://'))) {
+            return { uri: local, cacheKey: p };
+          }
+          const signed = bundle.signedUrls[p] || getCachedSignedUrl('evidence', p);
+          if (signed) return { uri: signed, cacheKey: p };
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
+const HistoryCheckThumbnail = memo(function HistoryCheckThumbnail({ check }: { check: WorkerCheck }) {
+  const initial = useMemo(() => getInitialHistoryThumb(check), [check.id, check.submissionId, check.image?.uri]);
+  const [sourceData, setSourceData] = useState<{ uri: string; cacheKey?: string } | null>(initial);
+  const [retryTick, setRetryTick] = useState(0);
+  const pathRef = useRef<string | null>(initial?.cacheKey || null);
+
+  const setSourceDataSafe = useCallback((next: { uri: string; cacheKey?: string } | null) => {
+    setSourceData((prev) => {
+      if (prev?.uri === next?.uri && prev?.cacheKey === next?.cacheKey) return prev;
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
-    const currentDirect = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
-    if (currentDirect) {
-      setSourceUri(currentDirect);
-      return;
-    }
     let isCancelled = false;
     async function resolveThumb() {
+      const knownPath =
+        check.workerReviews?.find((w) => w.frontDriveId)?.frontDriveId ||
+        check.workerReviews?.find((w) => w.backDriveId)?.backDriveId ||
+        null;
+
+      const currentDirect = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
+      if (currentDirect && !currentDirect.startsWith('file://')) {
+        if (knownPath) pathRef.current = knownPath;
+        setSourceDataSafe({ uri: currentDirect, cacheKey: knownPath || undefined });
+        return;
+      }
+
       const subId = check.submissionId || Number(String(check.id).replace(/\D/g, ''));
       if (subId && !isNaN(subId)) {
         try {
           const { getSubmissionWorkerPhotos, supabaseStorageService } = require('@/services/storage/supabase-storage.client');
-          const photosMap: Map<string, string> = await getSubmissionWorkerPhotos(subId);
-          let photoPath: string | null = null;
-          if (photosMap && photosMap.size > 0) {
-            const first = Array.from(photosMap.values())[0];
-            photoPath = typeof first === 'string' ? first : null;
+          let photoPath: string | null = knownPath;
+          if (!photoPath) {
+            const photosMap: Map<string, string> = await getSubmissionWorkerPhotos(subId);
+            if (photosMap && photosMap.size > 0) {
+              const first = Array.from(photosMap.values())[0];
+              photoPath = typeof first === 'string' ? first : null;
+            }
           }
           if (photoPath && !isCancelled) {
-            const { getCachedImageUriSync } = require('@/utils/image');
-            const localCached = getCachedImageUriSync(photoPath);
-            if (localCached && (Platform.OS !== 'web' || !localCached.startsWith('file://'))) {
-              setSourceUri(localCached);
-              check.image = { uri: localCached };
-              return;
+            pathRef.current = photoPath;
+            if (Platform.OS !== 'web') {
+              const { getCachedImageUri } = require('@/utils/image');
+              const localCached = await getCachedImageUri(photoPath).catch(() => null);
+              if (localCached && !isCancelled) {
+                setSourceDataSafe({ uri: localCached, cacheKey: photoPath });
+                check.image = { uri: localCached };
+                return;
+              }
             }
             const bucket = photoPath.startsWith('users/') ? 'avatars' : 'evidence';
             const signedRes = await supabaseStorageService.createSignedUrl(bucket, photoPath, 86400 * 7);
             const urlStr = typeof signedRes === 'string' ? signedRes : signedRes?.signedUrl;
             if (urlStr && typeof urlStr === 'string' && urlStr.startsWith('http') && !isCancelled) {
-              setSourceUri(urlStr);
+              setSourceDataSafe({ uri: urlStr, cacheKey: photoPath });
               check.image = { uri: urlStr };
+              return;
             }
           }
         } catch {}
+      }
+
+      if (currentDirect && !isCancelled) {
+        setSourceDataSafe({ uri: currentDirect, cacheKey: knownPath || undefined });
       }
     }
     void resolveThumb();
     return () => {
       isCancelled = true;
     };
-  }, [check.image?.uri, check.id, check.submissionId]);
+  }, [check.image?.uri, check.id, check.submissionId, retryTick, setSourceDataSafe]);
 
-  if (sourceUri) {
+  if (sourceData?.uri) {
     return (
       <Image
         cachePolicy="memory-disk"
-        source={{ uri: sourceUri }}
+        contentFit="cover"
+        onError={() => {
+          if (sourceData.uri.startsWith('file://')) {
+            try {
+              const { evictCachedImageSync, invalidateImageCache } = require('@/utils/image');
+              evictCachedImageSync(sourceData.uri);
+              if (pathRef.current) {
+                evictCachedImageSync(pathRef.current);
+                void invalidateImageCache(pathRef.current).catch(() => {});
+              }
+            } catch {}
+            check.image = undefined;
+            setSourceDataSafe(null);
+            setRetryTick((c) => c + 1);
+          }
+        }}
+        priority="high"
+        recyclingKey={sourceData.cacheKey || sourceData.uri}
+        source={{ uri: sourceData.uri, cacheKey: sourceData.cacheKey }}
         style={styles.thumbnail}
+        transition={150}
       />
     );
   }
@@ -109,7 +199,7 @@ function HistoryCheckThumbnail({ check }: { check: WorkerCheck }) {
       />
     </View>
   );
-}
+});
 
 export function SubmissionHistoryScreen() {
   const router = useRouter();
@@ -157,6 +247,16 @@ export function SubmissionHistoryScreen() {
   // Modal bottom sheet states
   const [selectedItem, setSelectedItem] = useState<WorkerCheck | null>(null);
   const [isDetailsModalVisible, setIsDetailsModalVisible] = useState(false);
+
+  useEffect(() => {
+    if (!selectedItem) return;
+    const latest = [...safeChecks, ...pendingChecks, ...unsafeChecks].find(
+      (c) => c.id === selectedItem.id
+    );
+    if (latest && latest !== selectedItem) {
+      setSelectedItem(latest);
+    }
+  }, [safeChecks, pendingChecks, unsafeChecks, selectedItem]);
 
   function openDetailsModal(item: WorkerCheck) {
     setSelectedItem(item);
@@ -360,10 +460,10 @@ export function SubmissionHistoryScreen() {
                       {item.workerReviews && item.workerReviews.length > 0 && (
                         <Text style={styles.workerSummaryText}>
                           {activeTab === 'unsafe' || (activeTab === 'all' && item.status === 'unsafe' && !item.workerReviews.some(w => w.status === 'safe'))
-                            ? `${item.workerReviews.filter((w) => w.status === 'unsafe').length} of ${item.workerCount || item.workerReviews.length} workers unsafe`
+                            ? `${item.workerReviews.filter((w) => w.status === 'unsafe').length} of ${item.totalSubmissionWorkers || item.workerCount || item.workerReviews.length} ${item.totalSubmissionWorkers === 1 ? 'worker' : 'workers'} unsafe`
                             : activeTab === 'all'
-                            ? `${item.workerReviews.filter((w) => w.status === 'safe').length} of ${item.workerCount || item.workerReviews.length} workers safe`
-                            : `${item.workerCount || item.workerReviews.length} workers pending review`}
+                            ? `${item.workerReviews.filter((w) => w.status === 'safe').length} of ${item.totalSubmissionWorkers || item.workerCount || item.workerReviews.length} ${item.totalSubmissionWorkers === 1 ? 'worker' : 'workers'} safe`
+                            : `${item.totalSubmissionWorkers || item.workerCount || item.workerReviews.length} workers pending review`}
                         </Text>
                       )}
 

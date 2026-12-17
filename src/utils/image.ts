@@ -1,8 +1,8 @@
 import { StorageError, StorageErrorCode } from '../services/storage/storage.errors';
 
 export const DEFAULT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-export const DEFAULT_UPLOAD_MAX_LONG_EDGE = 1920; // Target within 1600-2048px for sharp PPE inspection detail
-export const DEFAULT_UPLOAD_JPEG_QUALITY = 0.8; // Favors PPE detail while staying within the requested range
+export const DEFAULT_UPLOAD_MAX_LONG_EDGE = 2560; // 2K QHD resolution for ultra-sharp inspection clarity
+export const DEFAULT_UPLOAD_JPEG_QUALITY = 0.92; // 92% high-fidelity JPEG to avoid blocky artifacts on zoom
 const UPLOAD_STAGING_SUBDIR = 'ppeye_upload_staging/';
 
 export interface PrepareImageForUploadOptions {
@@ -421,7 +421,9 @@ export async function getCachedImageUri(fileIdOrKey: string): Promise<string | n
     try {
       const cacheDir = getCacheDir();
       const sanitizedKey = sanitizeFileName(key);
+      const safeSupabaseKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
       const candidateNames = [
+        `ppeye_supabase_${safeSupabaseKey}.jpg`,
         `ppeye_drive_${key}.jpg`,
         `ppeye_cached_${sanitizedKey}.jpg`,
         `ppeye_cached_${sanitizedKey}.png`,
@@ -468,6 +470,21 @@ export function getCachedImageUriSync(fileIdOrKey: string): string | null {
     return null;
   }
   return entry.localUri;
+}
+
+/**
+ * Synchronously evicts an in-memory cache index entry by storage key or local file:// URI.
+ * Used for instant self-healing fallback if an OS-purged local file fails to render.
+ */
+export function evictCachedImageSync(keyOrLocalUri?: string | null): void {
+  if (!keyOrLocalUri || !keyOrLocalUri.trim()) return;
+  const target = keyOrLocalUri.trim();
+  cacheIndex.delete(target);
+  for (const [k, entry] of cacheIndex.entries()) {
+    if (entry.localUri === target) {
+      cacheIndex.delete(k);
+    }
+  }
 }
 
 /**
@@ -542,6 +559,20 @@ export async function getImageUri(
         `Failed to download image for fileId "${cleanFileId}": ${err?.message ?? err}`,
         { cause: err }
       );
+    }
+
+    // Verify file exists on disk when downloaded by native provider (never register ghost file:// URIs)
+    if (!injectedDownloader) {
+      const FS = getFileSystem();
+      if (FS && typeof FS.getInfoAsync === 'function' && Boolean(FS.cacheDirectory || FS.documentDirectory)) {
+        const info = await FS.getInfoAsync(downloadResult.uri).catch(() => null);
+        if (!info?.exists || ((info as any).size ?? 0) === 0) {
+          throw new StorageError(
+            StorageErrorCode.DOWNLOAD_FAILED,
+            `Downloaded image missing or empty on disk at "${downloadResult.uri}".`
+          );
+        }
+      }
     }
 
     // 3. Register in cache index

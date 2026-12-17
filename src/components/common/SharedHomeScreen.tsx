@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Image, ImageSource } from 'expo-image';
 import { useFocusEffect, useSegments } from 'expo-router';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -19,6 +19,7 @@ import {
 } from '@/features/submissions/services/workerChecks.service';
 import { formatReviewTime, ReviewItem, useReviews } from '@/features/reviews/services/reviews.service';
 import { InProgressLimitModal } from '@/features/reviews/components/InProgressLimitModal';
+import { ExportReportBottomSheet } from '@/features/reviews/components/ExportReportBottomSheet';
 import {
   clearPendingSubmissionReviewCaptures,
   setPendingResubmissionContext,
@@ -29,6 +30,7 @@ import { SubmissionDetailsBottomSheet } from '@/features/submissions/components/
 import { NotificationBell } from '@/components/common/NotificationBell';
 import { RealtimeNotificationBanner } from '@/components/common/RealtimeNotificationBanner';
 import { useExpoPushToken } from '@/services/notifications/useExpoPushToken';
+import { useWindowSizeClass } from '@/hooks/useWindowSizeClass';
 import { DummyUserRole } from '@/utils/dummy-users';
 import { UserRole } from '@/features/auth/types';
 
@@ -62,33 +64,93 @@ function getBdtTimeOfDayKey(): 'morning' | 'afternoon' | 'evening' {
   return 'evening';
 }
 
-function VendorCheckThumbnail({ check }: { check: WorkerCheck }) {
+function getInitialVendorThumb(check: WorkerCheck): { uri: string; cacheKey?: string } | null {
+  const knownPath =
+    check.workerReviews?.find((w) => w.frontDriveId)?.frontDriveId ||
+    check.workerReviews?.find((w) => w.backDriveId)?.backDriveId ||
+    null;
+
+  if (knownPath) {
+    try {
+      const { getCachedImageUriSync } = require('@/utils/image');
+      const local = getCachedImageUriSync(knownPath);
+      if (local) return { uri: local, cacheKey: knownPath };
+      const { getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+      const bucket = knownPath.startsWith('users/') ? 'avatars' : 'evidence';
+      const signed = getCachedSignedUrl(bucket, knownPath);
+      if (signed) return { uri: signed, cacheKey: knownPath };
+    } catch {}
+  }
+
   const directUri = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
-  const [sourceUri, setSourceUri] = useState<string | null>(directUri);
+  if (directUri) return { uri: directUri, cacheKey: knownPath || undefined };
+
+  const subId = check.submissionId || Number(String(check.id).replace(/\D/g, ''));
+  if (subId && !isNaN(subId)) {
+    try {
+      const { getPreloadedSubmissionMediaSync, getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+      const { getCachedImageUriSync } = require('@/utils/image');
+      const bundle = getPreloadedSubmissionMediaSync(subId);
+      if (bundle && bundle.workers.length > 0) {
+        const p = bundle.workers[0]?.frontPath || bundle.workers[0]?.backPath;
+        if (p) {
+          const local = getCachedImageUriSync(p);
+          if (local) return { uri: local, cacheKey: p };
+          const signed = bundle.signedUrls[p] || getCachedSignedUrl('evidence', p);
+          if (signed) return { uri: signed, cacheKey: p };
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
+const VendorCheckThumbnail = memo(function VendorCheckThumbnail({ check }: { check: WorkerCheck }) {
+  const initial = useMemo(() => getInitialVendorThumb(check), [check.id, check.submissionId, check.image?.uri]);
+  const [sourceData, setSourceData] = useState<{ uri: string; cacheKey?: string } | null>(initial);
+  const [retryTick, setRetryTick] = useState(0);
+  const pathRef = useRef<string | null>(initial?.cacheKey || null);
+
+  const setSourceDataSafe = useCallback((next: { uri: string; cacheKey?: string } | null) => {
+    setSourceData((prev) => {
+      if (prev?.uri === next?.uri && prev?.cacheKey === next?.cacheKey) return prev;
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
-    const currentDirect = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
-    if (currentDirect) {
-      setSourceUri(currentDirect);
-      return;
-    }
     let isCancelled = false;
     async function resolveThumb() {
+      const knownPath =
+        check.workerReviews?.find((w) => w.frontDriveId)?.frontDriveId ||
+        check.workerReviews?.find((w) => w.backDriveId)?.backDriveId ||
+        null;
+
+      const currentDirect = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
+      if (currentDirect && !currentDirect.startsWith('file://')) {
+        if (knownPath) pathRef.current = knownPath;
+        setSourceDataSafe({ uri: currentDirect, cacheKey: knownPath || undefined });
+        return;
+      }
+
       const subId = check.submissionId || Number(String(check.id).replace(/\D/g, ''));
       if (subId && !isNaN(subId)) {
         try {
           const { getSubmissionWorkerPhotos, supabaseStorageService } = require('@/services/storage/supabase-storage.client');
-          const photosMap: Map<string, string> = await getSubmissionWorkerPhotos(subId);
-          let photoPath: string | null = null;
-          if (photosMap && photosMap.size > 0) {
-            const first = Array.from(photosMap.values())[0];
-            photoPath = typeof first === 'string' ? first : null;
+          let photoPath: string | null = knownPath;
+          if (!photoPath) {
+            const photosMap: Map<string, string> = await getSubmissionWorkerPhotos(subId);
+            if (photosMap && photosMap.size > 0) {
+              const first = Array.from(photosMap.values())[0];
+              photoPath = typeof first === 'string' ? first : null;
+            }
           }
           if (photoPath && !isCancelled) {
-            const { getCachedImageUriSync } = require('@/utils/image');
-            const localCached = getCachedImageUriSync(photoPath);
-            if (localCached) {
-              setSourceUri(localCached);
+            pathRef.current = photoPath;
+            const { getCachedImageUri } = require('@/utils/image');
+            const localCached = await getCachedImageUri(photoPath).catch(() => null);
+            if (localCached && !isCancelled) {
+              setSourceDataSafe({ uri: localCached, cacheKey: photoPath });
               check.image = { uri: localCached };
               return;
             }
@@ -96,25 +158,49 @@ function VendorCheckThumbnail({ check }: { check: WorkerCheck }) {
             const signedRes = await supabaseStorageService.createSignedUrl(bucket, photoPath, 86400 * 7);
             const urlStr = typeof signedRes === 'string' ? signedRes : signedRes?.signedUrl;
             if (urlStr && typeof urlStr === 'string' && urlStr.startsWith('http') && !isCancelled) {
-              setSourceUri(urlStr);
+              setSourceDataSafe({ uri: urlStr, cacheKey: photoPath });
               check.image = { uri: urlStr };
+              return;
             }
           }
         } catch {}
+      }
+
+      if (currentDirect && !isCancelled) {
+        setSourceDataSafe({ uri: currentDirect, cacheKey: knownPath || undefined });
       }
     }
     void resolveThumb();
     return () => {
       isCancelled = true;
     };
-  }, [check.image?.uri, check.id, check.submissionId]);
+  }, [check.image?.uri, check.id, check.submissionId, retryTick, setSourceDataSafe]);
 
-  if (sourceUri) {
+  if (sourceData?.uri) {
     return (
       <Image
         cachePolicy="memory-disk"
-        source={{ uri: sourceUri }}
+        contentFit="cover"
+        onError={() => {
+          if (sourceData.uri.startsWith('file://')) {
+            try {
+              const { evictCachedImageSync, invalidateImageCache } = require('@/utils/image');
+              evictCachedImageSync(sourceData.uri);
+              if (pathRef.current) {
+                evictCachedImageSync(pathRef.current);
+                void invalidateImageCache(pathRef.current).catch(() => {});
+              }
+            } catch {}
+            check.image = undefined;
+            setSourceDataSafe(null);
+            setRetryTick((c) => c + 1);
+          }
+        }}
+        priority="high"
+        recyclingKey={sourceData.cacheKey || sourceData.uri}
+        source={{ uri: sourceData.uri, cacheKey: sourceData.cacheKey }}
         style={vendorStyles.thumbnail}
+        transition={150}
       />
     );
   }
@@ -128,11 +214,12 @@ function VendorCheckThumbnail({ check }: { check: WorkerCheck }) {
       />
     </View>
   );
-}
+});
 
 export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {}) {
   const navigate = useNavigate();
   const insets = useSafeAreaInsets();
+  const { contentMaxWidth } = useWindowSizeClass();
   const { user } = useAuth();
   const segments = useSegments();
   const { t, i18n } = useTranslation('home');
@@ -140,6 +227,7 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
   const { pendingReviews, recentPendingReviews, inProgressCount, syncReviewsFromSupabase } = useReviews();
   const [isRefreshingReviewer, setIsRefreshingReviewer] = useState(false);
   const [isInProgressLimitModalVisible, setIsInProgressLimitModalVisible] = useState(false);
+  const [isExportBottomSheetVisible, setIsExportBottomSheetVisible] = useState(false);
   const [, setHomeFocusTick] = useState(0);
 
   const activeUser = user || authStore.user;
@@ -170,6 +258,14 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
 
   const [selectedVendorCheck, setSelectedVendorCheck] = useState<WorkerCheck | null>(null);
   const [isVendorDetailsModalVisible, setIsVendorDetailsModalVisible] = useState(false);
+
+  useEffect(() => {
+    if (!selectedVendorCheck) return;
+    const latest = vendorRecentChecks.find((c) => c.id === selectedVendorCheck.id);
+    if (latest && latest !== selectedVendorCheck) {
+      setSelectedVendorCheck(latest);
+    }
+  }, [vendorRecentChecks, selectedVendorCheck]);
 
   const handleVendorFixAndResubmit = useCallback((item: WorkerCheck) => {
     setIsVendorDetailsModalVisible(false);
@@ -212,7 +308,7 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
 
   const handleReviewerRefresh = useCallback(async () => {
     setIsRefreshingReviewer(true);
-    await syncReviewsFromSupabase();
+    await syncReviewsFromSupabase({ force: true });
     setIsRefreshingReviewer(false);
   }, [syncReviewsFromSupabase]);
 
@@ -261,8 +357,8 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
 
   if (isVendor) {
     return (
-      <SafeAreaView style={vendorStyles.safeArea}>
-        <View style={vendorStyles.shell}>
+      <SafeAreaView edges={['top', 'left', 'right']} style={vendorStyles.safeArea}>
+        <View style={[vendorStyles.shell, { maxWidth: contentMaxWidth }]}>
           <View style={vendorStyles.header}>
             <View style={vendorStyles.headerCopy}>
               <Text style={vendorStyles.greeting}>
@@ -305,7 +401,10 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
           </View>
 
           <ScrollView
-            contentContainerStyle={vendorStyles.scrollContent}
+            contentContainerStyle={[
+              vendorStyles.scrollContent,
+              { paddingBottom: 80 + Math.max(insets.bottom, 16) },
+            ]}
             showsVerticalScrollIndicator={false}
             style={vendorStyles.scroll}>
             <Pressable
@@ -384,12 +483,18 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
                     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
                     .map((item, index) => {
                       const isSafe = item.status === 'safe';
-                      const statusLabel = t(`external.statuses.${item.status}`);
+                      const statusKey = item.status || 'review';
+                      const statusLabel = t(`external.statuses.${statusKey}`, {
+                        defaultValue: statusKey === 'safe' ? 'Safe' : statusKey === 'unsafe' ? 'Unsafe' : 'Review',
+                      });
+                      const approvedByEhsText = t('external.history.approvedByEhs', {
+                        defaultValue: i18n.language === 'bn' ? 'EHS দ্বারা অনুমোদিত' : 'Approved by EHS',
+                      });
 
                       return (
                         <Pressable
                           accessibilityRole="button"
-                          key={item.id}
+                          key={String(item.id || index)}
                           onPress={() => {
                             setSelectedVendorCheck(item);
                             setIsVendorDetailsModalVisible(true);
@@ -412,15 +517,15 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
                             </View>
 
                             {/* Workers count summary text - matches Reviewer side */}
-                            {item.workerReviews && item.workerReviews.length > 0 && (
+                            {Boolean(item.workerReviews && item.workerReviews.length > 0) ? (
                               <Text style={vendorStyles.workerSummaryText}>
                                 {item.status === 'unsafe'
-                                  ? `${item.workerReviews.filter((w) => w.status === 'unsafe').length} of ${item.workerCount || item.workerReviews.length} workers unsafe`
+                                  ? `${item.workerReviews!.filter((w) => w.status === 'unsafe').length} of ${item.totalSubmissionWorkers || item.workerCount || item.workerReviews!.length} ${item.totalSubmissionWorkers === 1 ? 'worker' : 'workers'} unsafe`
                                   : item.status === 'safe'
-                                  ? `${item.workerReviews.filter((w) => w.status === 'safe').length} of ${item.workerCount || item.workerReviews.length} workers safe`
-                                  : `${item.workerCount || item.workerReviews.length} workers pending review`}
+                                  ? `${item.workerReviews!.filter((w) => w.status === 'safe').length} of ${item.totalSubmissionWorkers || item.workerCount || item.workerReviews!.length} ${item.totalSubmissionWorkers === 1 ? 'worker' : 'workers'} safe`
+                                  : `${item.totalSubmissionWorkers || item.workerCount || item.workerReviews!.length} workers pending review`}
                               </Text>
-                            )}
+                            ) : null}
 
                             <View style={vendorStyles.metaRow}>
                               <View
@@ -464,20 +569,43 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
                                     item.status === 'unsafe' && vendorStyles.unsafeText,
                                     item.status === 'review' && vendorStyles.reviewText,
                                   ]}>
-                                  {item.workerReviews && item.workerReviews.length > 1
-                                    ? item.status === 'unsafe'
-                                      ? `${item.workerReviews.filter((w) => w.status === 'unsafe').length} Unsafe`
-                                      : item.status === 'safe'
-                                      ? `${item.workerReviews.filter((w) => w.status === 'safe').length} Safe`
-                                      : statusLabel
+                                  {item.status === 'unsafe'
+                                    ? (i18n.language === 'bn' ? 'অনিরাপদ' : 'Unsafe')
+                                    : item.status === 'safe'
+                                    ? (i18n.language === 'bn' ? 'নিরাপদ' : 'Safe')
                                     : statusLabel}
                                 </Text>
                               </View>
 
                               {isSafe ? (
                                 <Text style={vendorStyles.badgeHint}>
-                                  {t('external.history.approvedByEhs')}
+                                  {approvedByEhsText}
                                 </Text>
+                              ) : null}
+
+                              {/* Resubmit button directly on unsafe card */}
+                              {item.status === 'unsafe' ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                  onPress={(e) => {
+                                    e.stopPropagation?.();
+                                    handleVendorFixAndResubmit(item);
+                                  }}
+                                  style={({ pressed }) => [
+                                    vendorStyles.inlineResubmitBtn,
+                                    pressed && { opacity: 0.75 },
+                                  ]}>
+                                  <Icon
+                                    color="#ffffff"
+                                    name={{ ios: 'arrow.clockwise', android: 'refresh', web: 'refresh' }}
+                                    size={12}
+                                    weight="bold"
+                                  />
+                                  <Text style={vendorStyles.inlineResubmitBtnText}>
+                                    {i18n.language === 'bn' ? 'পুনরায় জমা দিন' : 'Resubmit'}
+                                  </Text>
+                                </Pressable>
                               ) : null}
 
                               <Text style={vendorStyles.viewDetailsText}>Tap to view details</Text>
@@ -495,6 +623,7 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
             style={[
               vendorStyles.bottomNav,
               {
+                maxWidth: contentMaxWidth,
                 paddingBottom: Math.max(insets.bottom, 12),
                 height: 60 + Math.max(insets.bottom, 12),
               },
@@ -549,16 +678,42 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
 
   // Reviewer UI
   return (
-    <SafeAreaView style={reviewerStyles.safeArea}>
-      <View style={reviewerStyles.shell}>
+    <SafeAreaView edges={['top', 'left', 'right']} style={reviewerStyles.safeArea}>
+      <View style={[reviewerStyles.shell, { maxWidth: contentMaxWidth }]}>
         <View style={reviewerStyles.header}>
           <View style={{ flex: 1, paddingRight: 12 }}>
-            <Text numberOfLines={1} style={reviewerStyles.greeting}>
+            <Text numberOfLines={2} style={reviewerStyles.greeting}>
               {t('internal.greeting', { timeGreeting, name: userFirstName })}
             </Text>
             <Text style={reviewerStyles.role}>{activeUser?.designation || t('internal.role')}</Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <Pressable
+              accessibilityLabel="Export Report"
+              accessibilityRole="button"
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              onPress={() => setIsExportBottomSheetVisible(true)}
+              style={({ pressed }) => [
+                {
+                  width: 36,
+                  height: 36,
+                  borderRadius: 18,
+                  backgroundColor: '#f1f5f9',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: pressed ? 0.75 : 1,
+                },
+              ]}>
+              <Icon
+                color="#00376f"
+                name={{
+                  ios: 'square.and.arrow.up',
+                  android: 'file_download',
+                  web: 'download',
+                }}
+                size={20}
+              />
+            </Pressable>
             <NotificationBell role="reviewer" />
             <Pressable
               accessibilityLabel="Profile"
@@ -584,7 +739,10 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
         </View>
 
         <ScrollView
-          contentContainerStyle={reviewerStyles.scrollContent}
+          contentContainerStyle={[
+            reviewerStyles.scrollContent,
+            { paddingBottom: 80 + Math.max(insets.bottom, 16) },
+          ]}
           showsVerticalScrollIndicator={false}
           style={reviewerStyles.scroll}
           refreshControl={
@@ -724,6 +882,7 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
           style={[
             reviewerStyles.bottomNav,
             {
+              maxWidth: contentMaxWidth,
               paddingBottom: Math.max(insets.bottom, 10),
               height: 56 + Math.max(insets.bottom, 10),
             },
@@ -778,6 +937,11 @@ export function SharedHomeScreen({ role: propRole }: SharedHomeScreenProps = {})
           inProgressCount={inProgressCount}
           onClose={() => setIsInProgressLimitModalVisible(false)}
         />
+
+        <ExportReportBottomSheet
+          visible={isExportBottomSheetVisible}
+          onClose={() => setIsExportBottomSheetVisible(false)}
+        />
       </View>
     </SafeAreaView>
   );
@@ -831,7 +995,7 @@ const vendorStyles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingBottom: 16,
     paddingHorizontal: 20,
-    paddingTop: 32,
+    paddingTop: 16,
   },
   headerCopy: {
     flex: 1,
@@ -1096,6 +1260,20 @@ const vendorStyles = StyleSheet.create({
     color: vendorColors.textMuted,
     fontSize: 11,
     lineHeight: 14,
+  },
+  inlineResubmitBtn: {
+    alignItems: 'center',
+    backgroundColor: '#ba1a1a',
+    borderRadius: 8,
+    flexDirection: 'row',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  inlineResubmitBtnText: {
+    color: '#ffffff',
+    fontSize: 11,
+    fontWeight: '700',
   },
   emptyFeed: {
     alignItems: 'center',

@@ -14,6 +14,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '@/components/ui/Icon';
+import { FullscreenImageViewer } from '@/components/common/FullscreenImageViewer';
 import { assets } from '@/constants/assets';
 import {
   reasonIcons,
@@ -37,9 +38,12 @@ import {
 } from '@/services/vendor/vendorSubmissions.service';
 import {
   getCachedSignedUrl,
+  getPreloadedSubmissionMediaSync,
+  preloadSubmissionMedia,
   preloadSubmissionSignedUrls,
   supabaseStorageService,
 } from '@/services/storage/supabase-storage.client';
+import { evictCachedImageSync, getCachedImageUriSync, invalidateImageCache } from '@/utils/image';
 
 
 
@@ -104,8 +108,22 @@ export function SubmissionDetailsActionRequiredScreen() {
     }
     if (subId && !isNaN(subId)) {
       setTargetSubId(subId);
-      // Preload & cache 1-day signed URLs for all images in this submission
-      preloadSubmissionSignedUrls(subId).catch(() => {});
+      // Synchronous 0ms hydration from global media bundle
+      const cachedBundle = getPreloadedSubmissionMediaSync(subId);
+      if (cachedBundle && cachedBundle.workers.length > 0) {
+        const targetW = (targetWorkerSeq ? cachedBundle.workers.find((w) => w.sequenceNo === targetWorkerSeq) : null) ||
+          cachedBundle.workers[0];
+        if (targetW?.frontPath) {
+          const localFront = getCachedImageUriSync(targetW.frontPath);
+          setFrontSignedUrl(localFront || cachedBundle.signedUrls[targetW.frontPath] || null);
+        }
+        if (targetW?.backPath) {
+          const localBack = getCachedImageUriSync(targetW.backPath);
+          setBackSignedUrl(localBack || cachedBundle.signedUrls[targetW.backPath] || null);
+        }
+      }
+      // Single batched preload: workers + other_images + disk caching
+      preloadSubmissionMedia(subId).catch(() => {});
       getVendorSubmissionDetails(subId).then((res) => {
         if (res) setLiveDetail(res);
       });
@@ -127,16 +145,21 @@ export function SubmissionDetailsActionRequiredScreen() {
         if (rawFront.startsWith('http') || rawFront.startsWith('file://')) {
           setFrontSignedUrl(rawFront);
         } else {
-          const cached = getCachedSignedUrl('evidence', rawFront);
-          if (cached) {
-            setFrontSignedUrl(cached);
+          const local = getCachedImageUriSync(rawFront);
+          if (local) {
+            setFrontSignedUrl(local);
           } else {
-            supabaseStorageService
-              .createSignedUrl('evidence', rawFront, 86400)
-              .then((res) => {
-                if (!isCancelled && res.signedUrl) setFrontSignedUrl(res.signedUrl);
-              })
-              .catch(() => {});
+            const cached = getCachedSignedUrl('evidence', rawFront);
+            if (cached) {
+              setFrontSignedUrl(cached);
+            } else {
+              supabaseStorageService
+                .createSignedUrl('evidence', rawFront, 86400)
+                .then((res) => {
+                  if (!isCancelled && res.signedUrl) setFrontSignedUrl(res.signedUrl);
+                })
+                .catch(() => {});
+            }
           }
         }
       }
@@ -144,16 +167,21 @@ export function SubmissionDetailsActionRequiredScreen() {
         if (rawBack.startsWith('http') || rawBack.startsWith('file://')) {
           setBackSignedUrl(rawBack);
         } else {
-          const cached = getCachedSignedUrl('evidence', rawBack);
-          if (cached) {
-            setBackSignedUrl(cached);
+          const local = getCachedImageUriSync(rawBack);
+          if (local) {
+            setBackSignedUrl(local);
           } else {
-            supabaseStorageService
-              .createSignedUrl('evidence', rawBack, 86400)
-              .then((res) => {
-                if (!isCancelled && res.signedUrl) setBackSignedUrl(res.signedUrl);
-              })
-              .catch(() => {});
+            const cached = getCachedSignedUrl('evidence', rawBack);
+            if (cached) {
+              setBackSignedUrl(cached);
+            } else {
+              supabaseStorageService
+                .createSignedUrl('evidence', rawBack, 86400)
+                .then((res) => {
+                  if (!isCancelled && res.signedUrl) setBackSignedUrl(res.signedUrl);
+                })
+                .catch(() => {});
+            }
           }
         }
       }
@@ -169,8 +197,14 @@ export function SubmissionDetailsActionRequiredScreen() {
   const siteCode = extractSiteCode(siteName);
   const workerNumber =
     activeWorkerFromLive?.sequenceNo || targetWorkerSeq || currentWorker?.workerNumber || 1;
-  const frontPhotoUri = frontSignedUrl || (activeWorkerFromLive?.frontPhoto?.previewUrl?.startsWith('http') ? activeWorkerFromLive.frontPhoto.previewUrl : null);
-  const backPhotoUri = backSignedUrl || (activeWorkerFromLive?.backPhoto?.previewUrl?.startsWith('http') ? activeWorkerFromLive.backPhoto.previewUrl : null);
+  const frontPhotoUri =
+    (rawFront && getCachedImageUriSync(rawFront)) ||
+    frontSignedUrl ||
+    (activeWorkerFromLive?.frontPhoto?.previewUrl?.startsWith('http') ? activeWorkerFromLive.frontPhoto.previewUrl : null);
+  const backPhotoUri =
+    (rawBack && getCachedImageUriSync(rawBack)) ||
+    backSignedUrl ||
+    (activeWorkerFromLive?.backPhoto?.previewUrl?.startsWith('http') ? activeWorkerFromLive.backPhoto.previewUrl : null);
 
   function goBack() {
     if (router.canGoBack()) {
@@ -312,7 +346,7 @@ export function SubmissionDetailsActionRequiredScreen() {
             <View style={styles.alertTextContainer}>
               <Text style={styles.alertTitle}>Marked as UNSAFE by Reviewer</Text>
               <Text style={styles.alertLocation}>
-                {`${currentWorker?.siteName || 'Gazipur-ER-102'} • ${timeDisplay}`}
+                {`${siteName || 'Inspection Site'} • ${timeDisplay}`}
               </Text>
             </View>
           </View>
@@ -333,14 +367,7 @@ export function SubmissionDetailsActionRequiredScreen() {
 
                 const iconConfig = reasonIcons[matchedKey] || reasonIcons.other;
                 const isOther = matchedKey === 'other' || r.toLowerCase().includes('other');
-                const isMultiWorker = Boolean(currentWorker?.workerReviews && currentWorker.workerReviews.length > 1);
-                const workerNote =
-                  activeWorkerFromLive?.reasons?.find((reason) => reason.code.toLowerCase().includes('other') || reason.note)?.note ||
-                  currentWorker?.workerReviews?.find((w) => w.sequenceNo === workerNumber)?.otherReasonText ||
-                  (!isMultiWorker ? (currentWorker?.reviewerNote || liveDetail?.reviewerFeedback) : undefined);
-                const label = isOther && workerNote
-                  ? `Other: ${workerNote}`
-                  : (unsafeReasonLabels[matchedKey] || r);
+                const label = isOther ? 'Other' : (unsafeReasonLabels[matchedKey] || r);
 
                 return (
                   <View key={r} style={styles.reasonItem}>
@@ -434,8 +461,29 @@ export function SubmissionDetailsActionRequiredScreen() {
                   <Image
                     cachePolicy="memory-disk"
                     contentFit="cover"
-                    source={{ uri: frontPhotoUri }}
+                    onError={() => {
+                      if (frontPhotoUri.startsWith('file://')) {
+                        evictCachedImageSync(frontPhotoUri);
+                        if (rawFront) {
+                          evictCachedImageSync(rawFront);
+                          void invalidateImageCache(rawFront).catch(() => {});
+                          const signed = getCachedSignedUrl('evidence', rawFront);
+                          if (signed) {
+                            setFrontSignedUrl(signed);
+                          } else {
+                            supabaseStorageService
+                              .createSignedUrl('evidence', rawFront, 86400)
+                              .then((res) => res.signedUrl && setFrontSignedUrl(res.signedUrl))
+                              .catch(() => {});
+                          }
+                        }
+                      }
+                    }}
+                    priority="high"
+                    recyclingKey={rawFront || frontPhotoUri}
+                    source={{ uri: frontPhotoUri, cacheKey: rawFront || undefined }}
                     style={styles.photoImg}
+                    transition={150}
                   />
                 ) : (
                   <View style={styles.noPhotoContainer}>
@@ -474,8 +522,29 @@ export function SubmissionDetailsActionRequiredScreen() {
                   <Image
                     cachePolicy="memory-disk"
                     contentFit="cover"
-                    source={{ uri: backPhotoUri }}
+                    onError={() => {
+                      if (backPhotoUri.startsWith('file://')) {
+                        evictCachedImageSync(backPhotoUri);
+                        if (rawBack) {
+                          evictCachedImageSync(rawBack);
+                          void invalidateImageCache(rawBack).catch(() => {});
+                          const signed = getCachedSignedUrl('evidence', rawBack);
+                          if (signed) {
+                            setBackSignedUrl(signed);
+                          } else {
+                            supabaseStorageService
+                              .createSignedUrl('evidence', rawBack, 86400)
+                              .then((res) => res.signedUrl && setBackSignedUrl(res.signedUrl))
+                              .catch(() => {});
+                          }
+                        }
+                      }
+                    }}
+                    priority="high"
+                    recyclingKey={rawBack || backPhotoUri}
+                    source={{ uri: backPhotoUri, cacheKey: rawBack || undefined }}
                     style={styles.photoImg}
+                    transition={150}
                   />
                 ) : (
                   <View style={styles.noPhotoContainer}>
@@ -546,42 +615,12 @@ export function SubmissionDetailsActionRequiredScreen() {
         </View>
 
         {/* Fullscreen Photo Modal */}
-        <Modal
-          animationType="fade"
-          onRequestClose={() => setSelectedPhoto(null)}
-          transparent={true}
-          visible={selectedPhoto !== null}>
-          <View style={styles.photoModalOverlay}>
-            <Pressable
-              onPress={() => setSelectedPhoto(null)}
-              style={styles.photoModalBackdrop}
-            />
-            <View style={styles.photoModalContent}>
-              <View style={styles.photoModalHeader}>
-                <Text style={styles.photoModalTitle}>{selectedPhoto?.label}</Text>
-                <Pressable
-                  accessibilityLabel="Close photo"
-                  accessibilityRole="button"
-                  onPress={() => setSelectedPhoto(null)}
-                  style={styles.photoModalCloseButton}>
-                  <Icon
-                    color={colors.white}
-                    name={{ ios: 'xmark', android: 'close', web: 'close' }}
-                    size={22}
-                  />
-                </Pressable>
-              </View>
-              {selectedPhoto ? (
-                <Image
-                  cachePolicy="memory-disk"
-                  contentFit="contain"
-                  source={{ uri: selectedPhoto.uri }}
-                  style={styles.modalFullImage}
-                />
-              ) : null}
-            </View>
-          </View>
-        </Modal>
+        <FullscreenImageViewer
+          onClose={() => setSelectedPhoto(null)}
+          source={selectedPhoto ? { uri: selectedPhoto.uri } : null}
+          title={selectedPhoto?.label}
+          visible={selectedPhoto !== null}
+        />
       </View>
     </SafeAreaView>
   );

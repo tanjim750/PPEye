@@ -21,7 +21,8 @@ import {
   WorkerCheck,
 } from '@/features/submissions/services/workerChecks.service';
 import { HistoryInspectionPhoto } from '@/features/reviews/ReviewHistoryScreen';
-import { preloadSubmissionSignedUrls } from '@/services/storage/supabase-storage.client';
+import { FullscreenImageViewer } from '@/components/common/FullscreenImageViewer';
+import { preloadSubmissionMedia } from '@/services/storage/supabase-storage.client';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -39,7 +40,7 @@ const unsafeReasonLabels: Record<string, string> = {
   harness: 'No Safety Harness',
   helmet: 'No Safety Helmet',
   lanyard: 'No Safety Lanyard',
-  other: 'Other Violation',
+  other: 'Other',
   shoes: 'No Safety Shoes',
 };
 
@@ -90,7 +91,7 @@ export function SubmissionDetailsBottomSheet({
   // On opening submission: preload & reuse 1-day signed URLs for all images in submission
   useEffect(() => {
     if (visible && item?.submissionId) {
-      preloadSubmissionSignedUrls(item.submissionId).catch(() => {});
+      preloadSubmissionMedia(item.submissionId).catch(() => {});
     }
   }, [visible, item?.submissionId]);
 
@@ -150,29 +151,26 @@ export function SubmissionDetailsBottomSheet({
   const isContextUnsafe = contextTab === 'unsafe';
   const isContextPending = contextTab === 'pending';
 
-  const isUnsafe = isContextUnsafe || (!isContextSafe && item?.status === 'unsafe');
-  const isSafe = isContextSafe || (!isContextUnsafe && item?.status === 'safe');
-  const isPending = isContextPending || (!isContextSafe && !isContextUnsafe && item?.status === 'review');
+  const isUnsafe = item?.status === 'unsafe' || isContextUnsafe;
+  const isSafe = item?.status === 'safe' || (isContextSafe && !isContextUnsafe);
+  const isPending = item?.status === 'review' || (isContextPending && !isContextSafe && !isContextUnsafe);
 
-  const modalTitle = isContextUnsafe
+  const modalTitle = isUnsafe
     ? 'Unsafe Review Details'
-    : isContextSafe
+    : isSafe
       ? 'Safe Review Details'
-      : isUnsafe
-        ? 'Unsafe Review Details'
-        : isSafe
-          ? 'Safe Review Details'
-          : 'Pending Review Details';
+      : isPending
+        ? 'Pending Review Details'
+        : 'Review Details';
 
+  // If the check item is grouped by status, item.workerReviews already holds only that status's workers
   const workersToDisplay =
     item?.workerReviews && item.workerReviews.length > 0
       ? isContextUnsafe
         ? item.workerReviews.filter((w) => w.status === 'unsafe')
-        : isContextSafe
+        : isContextSafe && !isContextUnsafe
           ? item.workerReviews.filter((w) => w.status === 'safe')
-          : isUnsafe
-            ? item.workerReviews.filter((w) => w.status === 'unsafe')
-            : item.workerReviews
+          : item.workerReviews
       : [
           {
             sequenceNo: item?.workerNumber || 1,
@@ -387,9 +385,8 @@ export function SubmissionDetailsBottomSheet({
 
                                 const iconConfig = reasonIcons[matchedKey] || reasonIcons[r] || reasonIcons.other;
                                 const isOther = matchedKey === 'other' || r.toLowerCase().includes('other');
-                                const workerNote = worker.otherReasonText || (workersToDisplay.length === 1 ? item?.reviewerNote : undefined);
-                                const displayLabel = isOther && workerNote
-                                  ? `Other: ${workerNote}`
+                                const displayLabel = isOther
+                                  ? 'Other'
                                   : (unsafeReasonLabels[matchedKey] || unsafeReasonLabels[r] || r);
 
                                 return (
@@ -462,8 +459,8 @@ export function SubmissionDetailsBottomSheet({
               </View>
             </ScrollView>
 
-            {/* Footer Fix & Resubmit Button for Unsafe checks */}
-            {isUnsafe && !isContextSafe && onFixAndResubmit && item && (
+            {/* Footer Fix & Resubmit Button when current item represents unsafe check */}
+            {(isUnsafe || item?.status === 'unsafe' || item?.workerReviews?.some((w) => w.status === 'unsafe')) && onFixAndResubmit && item && (
               <View
                 style={[
                   detailsStyles.footerActionContainer,
@@ -493,92 +490,12 @@ export function SubmissionDetailsBottomSheet({
       </Modal>
 
       {/* Full-screen Photo Zoom Modal */}
-      <Modal
-        animationType="fade"
-        onRequestClose={closeZoomModal}
-        transparent={true}
-        visible={zoomModalVisible}>
-        <SafeAreaView style={zoomModalStyles.safeModal}>
-          <View style={zoomModalStyles.zoomHeader}>
-            <Text numberOfLines={1} style={zoomModalStyles.zoomHeaderTitle}>
-              {zoomedImage?.title || 'Inspection Photo'}
-            </Text>
-            <Pressable
-              accessibilityLabel="Close full screen photo"
-              accessibilityRole="button"
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              onPress={closeZoomModal}
-              style={zoomModalStyles.zoomCloseButton}>
-              <Icon
-                color="#ffffff"
-                name={{ ios: 'xmark', android: 'close', web: 'close' }}
-                size={20}
-                weight="bold"
-              />
-            </Pressable>
-          </View>
-
-          <ScrollView
-            centerContent
-            contentContainerStyle={zoomModalStyles.scrollContent}
-            maximumZoomScale={3}
-            minimumZoomScale={1}
-            showsHorizontalScrollIndicator={false}
-            showsVerticalScrollIndicator={false}
-            style={zoomModalStyles.scrollArea}>
-            {zoomedImage && (
-              <Image
-                cachePolicy="memory-disk"
-                contentFit="contain"
-                source={zoomedImage.source}
-                style={[
-                  zoomModalStyles.zoomedImage,
-                  { transform: [{ scale: zoomScale }] },
-                ]}
-              />
-            )}
-          </ScrollView>
-
-          <SafeAreaView edges={['bottom']} style={zoomModalStyles.safeFooter}>
-            <View style={zoomModalStyles.zoomControlsBar}>
-              <Pressable
-                accessibilityLabel="Zoom out"
-                accessibilityRole="button"
-                onPress={() => setZoomScale((s) => Math.max(1, s - 0.5))}
-                style={zoomModalStyles.controlButton}>
-                <Icon
-                  color="#ffffff"
-                  name={{ ios: 'minus', android: 'remove', web: 'remove' }}
-                  size={20}
-                  weight="bold"
-                />
-              </Pressable>
-              <Text style={zoomModalStyles.scaleIndicatorText}>
-                {Math.round(zoomScale * 100)}%
-              </Text>
-              <Pressable
-                accessibilityLabel="Zoom in"
-                accessibilityRole="button"
-                onPress={() => setZoomScale((s) => Math.min(3, s + 0.5))}
-                style={zoomModalStyles.controlButton}>
-                <Icon
-                  color="#ffffff"
-                  name={{ ios: 'plus', android: 'add', web: 'add' }}
-                  size={20}
-                  weight="bold"
-                />
-              </Pressable>
-              <Pressable
-                accessibilityLabel="Reset Zoom"
-                accessibilityRole="button"
-                onPress={() => setZoomScale(1)}
-                style={zoomModalStyles.resetZoomButton}>
-                <Text style={zoomModalStyles.resetZoomText}>Reset</Text>
-              </Pressable>
-            </View>
-          </SafeAreaView>
-        </SafeAreaView>
-      </Modal>
+      <FullscreenImageViewer
+        onClose={closeZoomModal}
+        source={zoomedImage?.source ?? null}
+        title={zoomedImage?.title}
+        visible={zoomModalVisible}
+      />
     </>
   );
 }

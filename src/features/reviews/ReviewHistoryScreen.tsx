@@ -18,6 +18,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '@/components/ui/Icon';
+import { FullscreenImageViewer } from '@/components/common/FullscreenImageViewer';
 import { assets } from '@/constants/assets';
 import {
   formatReviewDateTime,
@@ -28,8 +29,8 @@ import {
   useReviews,
 } from '@/features/reviews/services/reviews.service';
 import { supabase } from '@/services/supabase/client';
-import { getCachedImageUri, getImageUri } from '@/utils/image';
-import { preloadSubmissionSignedUrls } from '@/services/storage/supabase-storage.client';
+import { evictCachedImageSync, getCachedImageUri, invalidateImageCache } from '@/utils/image';
+import { preloadSubmissionMedia } from '@/services/storage/supabase-storage.client';
 
 const reviewerColors = {
   background: '#f9f9ff',
@@ -59,6 +60,12 @@ const reasonIcons: Record<string, { ios: string; android: string; web: string }>
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
+function extractStoragePathFromSignedUrl(uri?: string | null): string | null {
+  if (!uri || (!uri.startsWith('http://') && !uri.startsWith('https://'))) return null;
+  const match = uri.match(/\/object\/(?:sign|public|authenticated)\/(?:evidence|avatars)\/([^?#]+)/);
+  return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
+
 function extractDriveId(fileIdOrUri?: string | null): string | null {
   if (!fileIdOrUri || !fileIdOrUri.trim()) return null;
   const clean = fileIdOrUri.trim();
@@ -77,6 +84,8 @@ function extractDriveId(fileIdOrUri?: string | null): string | null {
   ) {
     return null;
   }
+  const signedPath = extractStoragePathFromSignedUrl(clean);
+  if (signedPath) return signedPath;
   // Only accept Supabase storage paths
   if (
     clean.startsWith('submissions/') ||
@@ -109,40 +118,102 @@ export function HistoryInspectionPhoto({
   workerTitle,
   onPressZoom,
 }: HistoryInspectionPhotoProps) {
-  const [photoSource, setPhotoSource] = useState<any>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const parsedSubId = Number(String(submissionId || '').replace(/\D/g, ''));
+
+  const initialResolved = useMemo(() => {
+    let targetPath = directDriveId || extractDriveId(fileIdOrUri);
+    if (!targetPath && !isNaN(parsedSubId) && parsedSubId > 0) {
+      try {
+        const { resolveSubmissionWorkerPhotoSync } = require('@/services/storage/supabase-storage.client');
+        targetPath = resolveSubmissionWorkerPhotoSync(parsedSubId, workerSequenceNo || 1, badgeLabel);
+      } catch {}
+    }
+
+    if (targetPath) {
+      try {
+        const { getCachedImageUriSync } = require('@/utils/image');
+        const local = getCachedImageUriSync(targetPath);
+        if (local && (Platform.OS !== 'web' || !local.startsWith('file://'))) {
+          return { source: { uri: local, cacheKey: targetPath }, storagePath: targetPath };
+        }
+        const { getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+        const bucket = targetPath.startsWith('users/') ? 'avatars' : 'evidence';
+        const cachedSigned = getCachedSignedUrl(bucket, targetPath);
+        if (cachedSigned) {
+          return { source: { uri: cachedSigned, cacheKey: targetPath }, storagePath: targetPath };
+        }
+      } catch {}
+    }
+
+    if (
+      fileIdOrUri &&
+      (fileIdOrUri.startsWith('file://') ||
+        fileIdOrUri.startsWith('ph://') ||
+        fileIdOrUri.startsWith('content://') ||
+        fileIdOrUri.startsWith('http://') ||
+        fileIdOrUri.startsWith('https://'))
+    ) {
+      const stableKey = targetPath || extractStoragePathFromSignedUrl(fileIdOrUri) || fileIdOrUri;
+      return { source: { uri: fileIdOrUri, cacheKey: stableKey }, storagePath: targetPath };
+    }
+
+    return { source: null, storagePath: targetPath || null };
+  }, [fileIdOrUri, directDriveId, parsedSubId, workerSequenceNo, badgeLabel]);
+
+  const [photoSource, setPhotoSource] = useState<any>(initialResolved.source);
+  const [isLoading, setIsLoading] = useState(!initialResolved.source);
   const [hasError, setHasError] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
   const retryCountRef = useRef(0);
+  const resolvedPathRef = useRef<string | null>(initialResolved.storagePath);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const updatePhotoSource = useCallback((next: any) => {
+    setPhotoSource((prev: any) => {
+      if (prev === next) return prev;
+      if (
+        prev &&
+        next &&
+        typeof prev === 'object' &&
+        typeof next === 'object' &&
+        prev.uri === next.uri &&
+        prev.cacheKey === next.cacheKey
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const photoIdentityKey = `${parsedSubId || submissionId || ''}:${workerSequenceNo}:${badgeLabel}:${directDriveId || ''}:${fileIdOrUri || ''}`;
+  const lastIdentityKeyRef = useRef(photoIdentityKey);
 
   useEffect(() => {
     let isCancelled = false;
-    setIsLoading(true);
+    const identityChanged = lastIdentityKeyRef.current !== photoIdentityKey;
+    if (identityChanged) {
+      lastIdentityKeyRef.current = photoIdentityKey;
+      retryCountRef.current = 0;
+      resolvedPathRef.current = initialResolved.storagePath;
+      updatePhotoSource(initialResolved.source);
+      setIsLoading(!initialResolved.source);
+    } else if (!photoSource && !initialResolved.source) {
+      setIsLoading(true);
+    }
     setHasError(false);
 
     async function resolveSource() {
-      // 1. Direct local file URI or already resolved HTTP signed URL
-      if (
-        fileIdOrUri &&
-        (fileIdOrUri.startsWith('file://') ||
-          fileIdOrUri.startsWith('ph://') ||
-          fileIdOrUri.startsWith('content://') ||
-          fileIdOrUri.startsWith('http://') ||
-          fileIdOrUri.startsWith('https://'))
-      ) {
-        if (!isCancelled) {
-          setPhotoSource({ uri: fileIdOrUri });
-          setIsLoading(false);
-        }
-        return;
-      }
-
-      // 2. Resolve Drive File ID
+      // 1. Resolve canonical Supabase storage path first whenever available
       let resolvedDriveId = directDriveId || extractDriveId(fileIdOrUri);
-
-      // If no drive ID from URL and submissionId is a database numeric ID, fetch from Supabase (memoized)
-      const parsedSubId = Number(String(submissionId || '').replace(/\D/g, ''));
       let resolvedFileProvider: string | null = null;
+
       if (!resolvedDriveId && !isNaN(parsedSubId) && parsedSubId > 0) {
         try {
           const { resolveSubmissionWorkerPhoto } = require('@/services/storage/supabase-storage.client');
@@ -156,30 +227,41 @@ export function HistoryInspectionPhoto({
         }
       }
 
-      if (resolvedDriveId) {
-        // If already a full URL, use it directly
-        if (resolvedDriveId.startsWith('http://') || resolvedDriveId.startsWith('https://')) {
-          if (!isCancelled) {
-            setPhotoSource({ uri: resolvedDriveId });
+      if (resolvedDriveId && !resolvedDriveId.startsWith('http://') && !resolvedDriveId.startsWith('https://')) {
+        resolvedPathRef.current = resolvedDriveId;
+      }
+
+      // 2. If we have a canonical Supabase storage path, prefer verified local disk file -> cached/fresh signed URL
+      if (resolvedDriveId && !resolvedDriveId.startsWith('http://') && !resolvedDriveId.startsWith('https://')) {
+        if (Platform.OS !== 'web') {
+          const cached = await getCachedImageUri(resolvedDriveId).catch(() => null);
+          if (cached && !isCancelled) {
+            updatePhotoSource({ uri: cached, cacheKey: resolvedDriveId });
             setIsLoading(false);
+            return;
           }
-          return;
         }
 
         const isSupabase =
           resolvedFileProvider === 'SUPABASE' ||
           resolvedDriveId.startsWith('submissions/') ||
           resolvedDriveId.startsWith('users/') ||
-          (resolvedDriveId.includes('/') && !resolvedDriveId.startsWith('http://') && !resolvedDriveId.startsWith('https://'));
+          resolvedDriveId.includes('/');
 
         if (isSupabase) {
           try {
-            const { supabaseStorageService } = require('@/services/storage/supabase-storage.client');
+            const { supabaseStorageService, getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
             const bucket = resolvedDriveId.startsWith('users/') ? 'avatars' : 'evidence';
+            const cachedSigned = getCachedSignedUrl(bucket, resolvedDriveId);
+            if (cachedSigned && !isCancelled) {
+              updatePhotoSource({ uri: cachedSigned, cacheKey: resolvedDriveId });
+              setIsLoading(false);
+              return;
+            }
             const signedRes = await supabaseStorageService.createSignedUrl(bucket, resolvedDriveId, 86400);
             const urlStr = typeof signedRes === 'string' ? signedRes : signedRes?.signedUrl;
             if (urlStr && typeof urlStr === 'string' && urlStr.startsWith('http') && !isCancelled) {
-              setPhotoSource({ uri: urlStr });
+              updatePhotoSource({ uri: urlStr, cacheKey: resolvedDriveId });
               setIsLoading(false);
               Image.prefetch(urlStr, 'memory-disk').catch(() => {});
               return;
@@ -188,45 +270,128 @@ export function HistoryInspectionPhoto({
             console.warn('[ReviewHistory] Error creating signed URL for:', resolvedDriveId, supErr);
           }
         }
+      }
 
-        // On native platforms, check disk cache for legacy or local files
-        if (Platform.OS !== 'web') {
-          const cached = await getCachedImageUri(resolvedDriveId).catch(() => null);
-          if (cached && !isCancelled) {
-            setPhotoSource({ uri: cached });
+      // 3. Direct local file URI or already resolved HTTP signed URL fallback
+      if (
+        fileIdOrUri &&
+        (fileIdOrUri.startsWith('file://') ||
+          fileIdOrUri.startsWith('ph://') ||
+          fileIdOrUri.startsWith('content://') ||
+          fileIdOrUri.startsWith('http://') ||
+          fileIdOrUri.startsWith('https://'))
+      ) {
+        if (fileIdOrUri.startsWith('file://') && Platform.OS !== 'web') {
+          const verifiedLocal = await getCachedImageUri(fileIdOrUri).catch(() => null);
+          if (!verifiedLocal) {
+            evictCachedImageSync(fileIdOrUri);
+            if (resolvedPathRef.current) evictCachedImageSync(resolvedPathRef.current);
+          } else if (!isCancelled) {
+            updatePhotoSource({ uri: verifiedLocal, cacheKey: resolvedPathRef.current || verifiedLocal });
             setIsLoading(false);
             return;
           }
-        }
-
-        // All Google Drive photos are completely removed
-        if (!isCancelled) {
-          setPhotoSource(null);
+        } else if (!isCancelled) {
+          const stableKey = resolvedPathRef.current || extractStoragePathFromSignedUrl(fileIdOrUri) || fileIdOrUri;
+          updatePhotoSource({ uri: fileIdOrUri, cacheKey: stableKey });
           setIsLoading(false);
+          return;
         }
-        return;
       }
 
-      // Fallback for sample/mock reviews
+      // 4. Fallback for sample/mock reviews
       if (!isCancelled) {
         if (!isNaN(parsedSubId) && parsedSubId > 0) {
-          setPhotoSource(null);
+          updatePhotoSource(null);
           setIsLoading(false);
         } else {
-          setPhotoSource(fallbackAsset);
+          updatePhotoSource(fallbackAsset);
           setIsLoading(false);
         }
       }
     }
 
-    resolveSource();
+    void resolveSource();
 
     return () => {
       isCancelled = true;
     };
-  }, [fileIdOrUri, directDriveId, submissionId, workerSequenceNo, badgeLabel, fallbackAsset, retryTick]);
+  }, [photoIdentityKey, fileIdOrUri, directDriveId, parsedSubId, workerSequenceNo, badgeLabel, fallbackAsset, retryTick, initialResolved, updatePhotoSource]);
 
   const handleError = () => {
+    const currentUri = typeof photoSource === 'object' ? photoSource?.uri : undefined;
+    const storagePath = resolvedPathRef.current;
+
+    // Self-heal 1: If a local file:// cache entry was purged or unreadable, evict it and switch immediately to signed URL
+    if (currentUri && typeof currentUri === 'string' && currentUri.startsWith('file://')) {
+      evictCachedImageSync(currentUri);
+      if (storagePath) {
+        evictCachedImageSync(storagePath);
+        void invalidateImageCache(storagePath).catch(() => {});
+        try {
+          const { supabaseStorageService, getCachedSignedUrl } = require('@/services/storage/supabase-storage.client');
+          const bucket = storagePath.startsWith('users/') ? 'avatars' : 'evidence';
+          const cachedSigned = getCachedSignedUrl(bucket, storagePath);
+          if (cachedSigned) {
+            updatePhotoSource({ uri: cachedSigned, cacheKey: storagePath });
+            setHasError(false);
+            return;
+          }
+          setIsLoading(true);
+          supabaseStorageService
+            .createSignedUrl(bucket, storagePath, 86400)
+            .then((res: any) => {
+              const urlStr = typeof res === 'string' ? res : res?.signedUrl;
+              if (isMountedRef.current && urlStr && urlStr.startsWith('http')) {
+                updatePhotoSource({ uri: urlStr, cacheKey: storagePath });
+                setHasError(false);
+                setIsLoading(false);
+              } else if (isMountedRef.current) {
+                setIsLoading(false);
+                setHasError(true);
+              }
+            })
+            .catch(() => {
+              if (isMountedRef.current) {
+                setIsLoading(false);
+                setHasError(true);
+              }
+            });
+          return;
+        } catch {}
+      }
+    }
+
+    // Self-heal 2: Retry once with a force-refreshed signed URL if token expired or network hiccuped
+    if (storagePath && retryCountRef.current < 1) {
+      retryCountRef.current += 1;
+      try {
+        const { supabaseStorageService } = require('@/services/storage/supabase-storage.client');
+        const bucket = storagePath.startsWith('users/') ? 'avatars' : 'evidence';
+        setIsLoading(true);
+        supabaseStorageService
+          .createSignedUrl(bucket, storagePath, 86400, { forceRefresh: true })
+          .then((res: any) => {
+            const urlStr = typeof res === 'string' ? res : res?.signedUrl;
+            if (isMountedRef.current && urlStr && urlStr.startsWith('http')) {
+              updatePhotoSource({ uri: urlStr, cacheKey: storagePath });
+              setHasError(false);
+              setIsLoading(false);
+            } else if (isMountedRef.current) {
+              setIsLoading(false);
+              setHasError(true);
+            }
+          })
+          .catch(() => {
+            if (isMountedRef.current) {
+              setIsLoading(false);
+              setHasError(true);
+            }
+          });
+        return;
+      } catch {}
+    }
+
     setIsLoading(false);
     setHasError(true);
   };
@@ -238,6 +403,7 @@ export function HistoryInspectionPhoto({
       disabled={!photoSource && !hasError}
       onPress={() => {
         if (hasError) {
+          retryCountRef.current = 0;
           setHasError(false);
           setIsLoading(true);
           setRetryTick((c) => c + 1);
@@ -257,10 +423,13 @@ export function HistoryInspectionPhoto({
           cachePolicy="memory-disk"
           contentFit="cover"
           onError={handleError}
+          onLoad={() => setIsLoading(false)}
           onLoadEnd={() => setIsLoading(false)}
-          onLoadStart={() => setIsLoading(true)}
+          priority="high"
+          recyclingKey={photoSource?.cacheKey || photoSource?.uri || undefined}
           source={photoSource}
           style={detailsStyles.photoImg}
+          transition={150}
         />
       ) : hasError ? (
         <View style={detailsStyles.photoPlaceholder}>
@@ -326,18 +495,32 @@ export function ReviewHistoryScreen() {
     }
   }, [params.tab]);
   const [selectedUnsafeItem, setSelectedUnsafeItem] = useState<ReviewItem | null>(null);
+  const hasAutoOpenedRef = useRef<string | null>(null);
+  const modalGenRef = useRef(0);
 
   // Auto-open specific review item if submissionId is passed
   useEffect(() => {
-    if (params.submissionId) {
+    if (params.submissionId && hasAutoOpenedRef.current !== String(params.submissionId)) {
       const match = [...safeReviews, ...unsafeReviews].find(
         (r) => String(r.id) === String(params.submissionId)
       );
       if (match) {
+        hasAutoOpenedRef.current = String(params.submissionId);
         openUnsafeModal(match);
       }
     }
   }, [params.submissionId, safeReviews, unsafeReviews]);
+
+  // Keep open modal item synced when Supabase review records refresh in background
+  useEffect(() => {
+    if (!selectedUnsafeItem) return;
+    const latest = [...safeReviews, ...unsafeReviews].find(
+      (r) => String(r.id) === String(selectedUnsafeItem.id)
+    );
+    if (latest && latest !== selectedUnsafeItem) {
+      setSelectedUnsafeItem(latest);
+    }
+  }, [safeReviews, unsafeReviews, selectedUnsafeItem]);
 
   const translateY = useRef(new Animated.Value(0)).current;
 
@@ -371,12 +554,18 @@ export function ReviewHistoryScreen() {
   }
 
   function closeModal() {
+    const closeGen = ++modalGenRef.current;
+    if (params.submissionId) {
+      router.setParams({ submissionId: '' });
+    }
     Animated.timing(translateY, {
       toValue: 600,
       duration: 180,
       useNativeDriver: true,
-    }).start(() => {
-      setSelectedUnsafeItem(null);
+    }).start(({ finished }) => {
+      if (finished && modalGenRef.current === closeGen) {
+        setSelectedUnsafeItem(null);
+      }
     });
   }
 
@@ -410,10 +599,12 @@ export function ReviewHistoryScreen() {
   ).current;
 
   function openUnsafeModal(item: ReviewItem) {
+    modalGenRef.current += 1;
+    translateY.stopAnimation();
     translateY.setValue(0);
     setSelectedUnsafeItem(item);
     if (item.id) {
-      preloadSubmissionSignedUrls(item.id).catch(() => {});
+      preloadSubmissionMedia(item.id).catch(() => {});
     }
   }
 
@@ -605,7 +796,7 @@ export function ReviewHistoryScreen() {
                           ).map((r) => (
                             <View key={r} style={styles.reasonTag}>
                               <Text style={styles.reasonTagText}>
-                                {unsafeReasonLabels[r] || r}
+                                {r.toLowerCase().includes('other') ? 'Other' : (unsafeReasonLabels[r] || r)}
                               </Text>
                             </View>
                           ))}
@@ -833,6 +1024,7 @@ export function ReviewHistoryScreen() {
                                 <View style={detailsStyles.reasonsGrid}>
                                   {worker.unsafeReasons && worker.unsafeReasons.length > 0 ? (
                                     worker.unsafeReasons.map((r) => {
+                                      const isOther = r.toLowerCase().includes('other');
                                       const iconConfig = reasonIcons[r] || reasonIcons.other;
                                       return (
                                         <View key={r} style={detailsStyles.reasonItem}>
@@ -844,7 +1036,7 @@ export function ReviewHistoryScreen() {
                                             />
                                           </View>
                                           <Text style={detailsStyles.reasonItemText}>
-                                            {unsafeReasonLabels[r] || r}
+                                            {isOther ? 'Other' : (unsafeReasonLabels[r] || r)}
                                           </Text>
                                         </View>
                                       );
@@ -910,121 +1102,12 @@ export function ReviewHistoryScreen() {
         </Modal>
 
         {/* Full-Screen Image Zoom Inspection Modal */}
-        <Modal
-          animationType="fade"
-          onRequestClose={closeZoomModal}
-          transparent={true}
-          visible={zoomModalVisible}>
-          <View style={zoomModalStyles.overlay}>
-            {/* Safe Header */}
-            <SafeAreaView edges={['top']} style={zoomModalStyles.safeHeader}>
-              <View style={zoomModalStyles.header}>
-                <View style={zoomModalStyles.headerTitleContainer}>
-                  <Text numberOfLines={1} style={zoomModalStyles.headerTitle}>
-                    {zoomedImage?.title || 'Inspect Image'}
-                  </Text>
-                  <Text style={zoomModalStyles.headerSubtitle}>
-                    Pinch or use buttons below to zoom
-                  </Text>
-                </View>
-                <Pressable
-                  accessibilityLabel="Close image view"
-                  accessibilityRole="button"
-                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                  onPress={closeZoomModal}
-                  style={({ pressed }) => [
-                    zoomModalStyles.closeButton,
-                    pressed && styles.pressedOpacity,
-                  ]}>
-                  <Icon
-                    color="#ffffff"
-                    name={{ ios: 'xmark', android: 'close', web: 'close' }}
-                    size={20}
-                    weight="bold"
-                  />
-                </Pressable>
-              </View>
-            </SafeAreaView>
-
-            {/* Zoomable Image View */}
-            <ScrollView
-              bounces={false}
-              contentContainerStyle={zoomModalStyles.scrollContent}
-              maximumZoomScale={4}
-              minimumZoomScale={1}
-              showsHorizontalScrollIndicator={false}
-              showsVerticalScrollIndicator={false}
-              style={zoomModalStyles.scrollArea}>
-              {zoomedImage?.source && (
-                <Animated.View
-                  style={{
-                    transform: [{ scale: zoomScale }],
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}>
-                  <Image
-                    cachePolicy="memory-disk"
-                    contentFit="contain"
-                    source={zoomedImage.source}
-                    style={zoomModalStyles.zoomedImage}
-                  />
-                </Animated.View>
-              )}
-            </ScrollView>
-
-            {/* Bottom Controls Bar */}
-            <SafeAreaView edges={['bottom']} style={zoomModalStyles.safeFooter}>
-              <View style={zoomModalStyles.zoomControlsBar}>
-                <Pressable
-                  accessibilityLabel="Zoom Out"
-                  accessibilityRole="button"
-                  disabled={zoomScale <= 1}
-                  onPress={handleZoomOut}
-                  style={({ pressed }) => [
-                    zoomModalStyles.controlBtn,
-                    zoomScale <= 1 && zoomModalStyles.controlBtnDisabled,
-                    pressed && styles.pressedOpacity,
-                  ]}>
-                  <Icon
-                    color="#ffffff"
-                    name={{ ios: 'minus.magnifyingglass', android: 'zoom_out', web: 'zoom_out' }}
-                    size={20}
-                  />
-                </Pressable>
-
-                <Pressable
-                  accessibilityLabel="Reset Zoom"
-                  accessibilityRole="button"
-                  onPress={handleResetZoom}
-                  style={({ pressed }) => [
-                    zoomModalStyles.resetBtn,
-                    pressed && styles.pressedOpacity,
-                  ]}>
-                  <Text style={zoomModalStyles.resetText}>
-                    {Math.round(zoomScale * 100)}%
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityLabel="Zoom In"
-                  accessibilityRole="button"
-                  disabled={zoomScale >= 4}
-                  onPress={handleZoomIn}
-                  style={({ pressed }) => [
-                    zoomModalStyles.controlBtn,
-                    zoomScale >= 4 && zoomModalStyles.controlBtnDisabled,
-                    pressed && styles.pressedOpacity,
-                  ]}>
-                  <Icon
-                    color="#ffffff"
-                    name={{ ios: 'plus.magnifyingglass', android: 'zoom_in', web: 'zoom_in' }}
-                    size={20}
-                  />
-                </Pressable>
-              </View>
-            </SafeAreaView>
-          </View>
-        </Modal>
+        <FullscreenImageViewer
+          onClose={closeZoomModal}
+          source={zoomedImage?.source ?? null}
+          title={zoomedImage?.title}
+          visible={zoomModalVisible}
+        />
       </View>
     </SafeAreaView>
   );
