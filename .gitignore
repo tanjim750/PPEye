@@ -36,6 +36,7 @@ yarn-error.*
 # local env files
 .env*.local
 .env
+.env.example
 google-services.json
 service-account*.json
 firebase-service-account.json
