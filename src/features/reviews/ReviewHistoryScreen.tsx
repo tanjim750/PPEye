@@ -1,17 +1,35 @@
-import { useRouter } from 'expo-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Image } from 'expo-image';
-import { useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import {
+  ActivityIndicator,
+  Animated,
+  Dimensions,
+  Modal,
+  PanResponder,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '@/components/ui/Icon';
 import { assets } from '@/constants/assets';
 import {
+  formatReviewDateTime,
+  formatReviewTime,
   ReviewItem,
+  sortReviewsChronologically,
   unsafeReasonLabels,
   useReviews,
 } from '@/features/reviews/services/reviews.service';
+import { supabase } from '@/services/supabase/client';
+import { getCachedImageUri, getImageUri } from '@/utils/image';
+import { preloadSubmissionSignedUrls } from '@/services/storage/supabase-storage.client';
 
 const reviewerColors = {
   background: '#f9f9ff',
@@ -20,7 +38,7 @@ const reviewerColors = {
   chipRed: 'rgba(186, 26, 26, 0.1)',
   errorRed: '#ba1a1a',
   outlineVariant: '#c0c7d5',
-  primary: '#005cad',
+  primary: '#0082F0',
   primaryFixed: '#d5e3ff',
   successGreen: '#16A34A',
   surface: '#ffffff',
@@ -39,16 +57,370 @@ const reasonIcons: Record<string, { ios: string; android: string; web: string }>
   shoes: { ios: 'shoeprints.fill', android: 'directions_walk', web: 'directions_walk' },
 };
 
+const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
+
+function extractDriveId(fileIdOrUri?: string | null): string | null {
+  if (!fileIdOrUri || !fileIdOrUri.trim()) return null;
+  const clean = fileIdOrUri.trim();
+  if (
+    clean.startsWith('file://') ||
+    clean.startsWith('ph://') ||
+    clean.startsWith('content://')
+  ) {
+    return null;
+  }
+  // Ignore any Google Drive URLs or Drive file IDs
+  if (
+    clean.includes('drive.google.com') ||
+    clean.includes('googleusercontent.com') ||
+    clean.includes('googleapis.com/drive')
+  ) {
+    return null;
+  }
+  // Only accept Supabase storage paths
+  if (
+    clean.startsWith('submissions/') ||
+    clean.startsWith('users/') ||
+    (clean.includes('/') && !clean.startsWith('http://') && !clean.startsWith('https://'))
+  ) {
+    return clean;
+  }
+  return null;
+}
+
+export interface HistoryInspectionPhotoProps {
+  badgeLabel: 'FRONT' | 'BACK';
+  fileIdOrUri?: string | null;
+  driveId?: string | null;
+  submissionId?: string;
+  workerSequenceNo: number;
+  fallbackAsset: any;
+  workerTitle: string;
+  onPressZoom?: (source: any, title: string) => void;
+}
+
+export function HistoryInspectionPhoto({
+  badgeLabel,
+  fileIdOrUri,
+  driveId: directDriveId,
+  submissionId,
+  workerSequenceNo,
+  fallbackAsset,
+  workerTitle,
+  onPressZoom,
+}: HistoryInspectionPhotoProps) {
+  const [photoSource, setPhotoSource] = useState<any>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [hasError, setHasError] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
+  const retryCountRef = useRef(0);
+
+  useEffect(() => {
+    let isCancelled = false;
+    setIsLoading(true);
+    setHasError(false);
+
+    async function resolveSource() {
+      // 1. Direct local file URI or already resolved HTTP signed URL
+      if (
+        fileIdOrUri &&
+        (fileIdOrUri.startsWith('file://') ||
+          fileIdOrUri.startsWith('ph://') ||
+          fileIdOrUri.startsWith('content://') ||
+          fileIdOrUri.startsWith('http://') ||
+          fileIdOrUri.startsWith('https://'))
+      ) {
+        if (!isCancelled) {
+          setPhotoSource({ uri: fileIdOrUri });
+          setIsLoading(false);
+        }
+        return;
+      }
+
+      // 2. Resolve Drive File ID
+      let resolvedDriveId = directDriveId || extractDriveId(fileIdOrUri);
+
+      // If no drive ID from URL and submissionId is a database numeric ID, fetch from Supabase (memoized)
+      const parsedSubId = Number(String(submissionId || '').replace(/\D/g, ''));
+      let resolvedFileProvider: string | null = null;
+      if (!resolvedDriveId && !isNaN(parsedSubId) && parsedSubId > 0) {
+        try {
+          const { resolveSubmissionWorkerPhoto } = require('@/services/storage/supabase-storage.client');
+          const photoPath = await resolveSubmissionWorkerPhoto(parsedSubId, workerSequenceNo || 1, badgeLabel);
+          if (photoPath) {
+            resolvedDriveId = photoPath;
+            resolvedFileProvider = 'SUPABASE';
+          }
+        } catch (err) {
+          console.warn('[ReviewHistory] Error resolving worker photo:', err);
+        }
+      }
+
+      if (resolvedDriveId) {
+        // If already a full URL, use it directly
+        if (resolvedDriveId.startsWith('http://') || resolvedDriveId.startsWith('https://')) {
+          if (!isCancelled) {
+            setPhotoSource({ uri: resolvedDriveId });
+            setIsLoading(false);
+          }
+          return;
+        }
+
+        const isSupabase =
+          resolvedFileProvider === 'SUPABASE' ||
+          resolvedDriveId.startsWith('submissions/') ||
+          resolvedDriveId.startsWith('users/') ||
+          (resolvedDriveId.includes('/') && !resolvedDriveId.startsWith('http://') && !resolvedDriveId.startsWith('https://'));
+
+        if (isSupabase) {
+          try {
+            const { supabaseStorageService } = require('@/services/storage/supabase-storage.client');
+            const bucket = resolvedDriveId.startsWith('users/') ? 'avatars' : 'evidence';
+            const signedRes = await supabaseStorageService.createSignedUrl(bucket, resolvedDriveId, 86400);
+            const urlStr = typeof signedRes === 'string' ? signedRes : signedRes?.signedUrl;
+            if (urlStr && typeof urlStr === 'string' && urlStr.startsWith('http') && !isCancelled) {
+              setPhotoSource({ uri: urlStr });
+              setIsLoading(false);
+              Image.prefetch(urlStr, 'memory-disk').catch(() => {});
+              return;
+            }
+          } catch (supErr) {
+            console.warn('[ReviewHistory] Error creating signed URL for:', resolvedDriveId, supErr);
+          }
+        }
+
+        // On native platforms, check disk cache for legacy or local files
+        if (Platform.OS !== 'web') {
+          const cached = await getCachedImageUri(resolvedDriveId).catch(() => null);
+          if (cached && !isCancelled) {
+            setPhotoSource({ uri: cached });
+            setIsLoading(false);
+            return;
+          }
+        }
+
+        // All Google Drive photos are completely removed
+        if (!isCancelled) {
+          setPhotoSource(null);
+          setIsLoading(false);
+        }
+        return;
+      }
+
+      // Fallback for sample/mock reviews
+      if (!isCancelled) {
+        if (!isNaN(parsedSubId) && parsedSubId > 0) {
+          setPhotoSource(null);
+          setIsLoading(false);
+        } else {
+          setPhotoSource(fallbackAsset);
+          setIsLoading(false);
+        }
+      }
+    }
+
+    resolveSource();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [fileIdOrUri, directDriveId, submissionId, workerSequenceNo, badgeLabel, fallbackAsset, retryTick]);
+
+  const handleError = () => {
+    setIsLoading(false);
+    setHasError(true);
+  };
+
+  return (
+    <Pressable
+      accessibilityLabel={`Inspect ${badgeLabel} photo`}
+      accessibilityRole="button"
+      disabled={!photoSource && !hasError}
+      onPress={() => {
+        if (hasError) {
+          setHasError(false);
+          setIsLoading(true);
+          setRetryTick((c) => c + 1);
+          return;
+        }
+        if (photoSource && onPressZoom) {
+          onPressZoom(photoSource, `${workerTitle} • ${badgeLabel} VIEW`);
+        }
+      }}
+      style={detailsStyles.photoCard}>
+      <View pointerEvents="none" style={detailsStyles.photoBadge}>
+        <Text style={detailsStyles.photoBadgeText}>{badgeLabel}</Text>
+      </View>
+
+      {photoSource ? (
+        <Image
+          cachePolicy="memory-disk"
+          contentFit="cover"
+          onError={handleError}
+          onLoadEnd={() => setIsLoading(false)}
+          onLoadStart={() => setIsLoading(true)}
+          source={photoSource}
+          style={detailsStyles.photoImg}
+        />
+      ) : hasError ? (
+        <View style={detailsStyles.photoPlaceholder}>
+          <Icon
+            color={reviewerColors.errorRed}
+            name={{ ios: 'exclamationmark.triangle', android: 'warning', web: 'warning' }}
+            size={22}
+          />
+          <Text style={detailsStyles.photoPlaceholderText}>Failed to load</Text>
+        </View>
+      ) : !isLoading ? (
+        <View style={detailsStyles.photoPlaceholder}>
+          <Icon
+            color={reviewerColors.outlineVariant}
+            name={{ ios: 'camera.fill', android: 'photo_camera', web: 'photo_camera' }}
+            size={22}
+          />
+          <Text style={detailsStyles.photoPlaceholderText}>No photo</Text>
+        </View>
+      ) : null}
+
+      {isLoading && (
+        <View pointerEvents="none" style={detailsStyles.photoLoadingOverlay}>
+          <ActivityIndicator color={reviewerColors.primary} size="small" />
+        </View>
+      )}
+
+      {Boolean(photoSource && !hasError && !isLoading) && (
+        <View pointerEvents="none" style={detailsStyles.photoZoomBadge}>
+          <Icon
+            color="#ffffff"
+            name={{ ios: 'arrow.up.left.and.arrow.down.right', android: 'zoom_in', web: 'zoom_in' }}
+            size={13}
+            weight="bold"
+          />
+        </View>
+      )}
+    </Pressable>
+  );
+}
+
 export function ReviewHistoryScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { t } = useTranslation('home');
-  const { safeReviews, unsafeReviews } = useReviews();
+  const { safeReviews, unsafeReviews, syncReviewsFromSupabase } = useReviews();
+
+  useFocusEffect(
+    useCallback(() => {
+      syncReviewsFromSupabase();
+    }, [syncReviewsFromSupabase])
+  );
 
   // 2 Tabs: "Safe reviewed" and "Unsafe reviewed"
-  const [activeTab, setActiveTab] = useState<'safe' | 'unsafe'>('safe');
+  const params = useLocalSearchParams<{ tab?: 'safe' | 'unsafe'; submissionId?: string }>();
+  const [activeTab, setActiveTab] = useState<'safe' | 'unsafe'>(
+    params.tab === 'unsafe' ? 'unsafe' : 'safe'
+  );
+
+  useEffect(() => {
+    if (params.tab === 'unsafe' || params.tab === 'safe') {
+      setActiveTab(params.tab);
+    }
+  }, [params.tab]);
   const [selectedUnsafeItem, setSelectedUnsafeItem] = useState<ReviewItem | null>(null);
 
-  const displayedList = activeTab === 'safe' ? safeReviews : unsafeReviews;
+  // Auto-open specific review item if submissionId is passed
+  useEffect(() => {
+    if (params.submissionId) {
+      const match = [...safeReviews, ...unsafeReviews].find(
+        (r) => String(r.id) === String(params.submissionId)
+      );
+      if (match) {
+        openUnsafeModal(match);
+      }
+    }
+  }, [params.submissionId, safeReviews, unsafeReviews]);
+
+  const translateY = useRef(new Animated.Value(0)).current;
+
+  // Full-screen image zoom modal states & handlers
+  const [zoomModalVisible, setZoomModalVisible] = useState(false);
+  const [zoomedImage, setZoomedImage] = useState<{ source: any; title: string } | null>(null);
+  const [zoomScale, setZoomScale] = useState(1);
+
+  function openZoomModal(source: any, title: string) {
+    setZoomedImage({ source, title });
+    setZoomScale(1);
+    setZoomModalVisible(true);
+  }
+
+  function closeZoomModal() {
+    setZoomModalVisible(false);
+    setZoomedImage(null);
+    setZoomScale(1);
+  }
+
+  function handleZoomIn() {
+    setZoomScale((prev) => Math.min(Number((prev + 0.5).toFixed(1)), 4));
+  }
+
+  function handleZoomOut() {
+    setZoomScale((prev) => Math.max(Number((prev - 0.5).toFixed(1)), 1));
+  }
+
+  function handleResetZoom() {
+    setZoomScale(1);
+  }
+
+  function closeModal() {
+    Animated.timing(translateY, {
+      toValue: 600,
+      duration: 180,
+      useNativeDriver: true,
+    }).start(() => {
+      setSelectedUnsafeItem(null);
+    });
+  }
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onStartShouldSetPanResponderCapture: () => false,
+      onMoveShouldSetPanResponder: (_, gestureState) => gestureState.dy > 1,
+      onMoveShouldSetPanResponderCapture: (_, gestureState) => gestureState.dy > 1,
+      onPanResponderMove: (_, gestureState) => {
+        if (gestureState.dy > 0) {
+          translateY.setValue(gestureState.dy);
+        }
+      },
+      onPanResponderRelease: (_, gestureState) => {
+        // Any downward drag or tap slides down and closes. NEVER bounce back!
+        if (gestureState.dy >= 0 || gestureState.vy >= 0) {
+          closeModal();
+        } else {
+          Animated.timing(translateY, {
+            toValue: 0,
+            duration: 80,
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        closeModal();
+      },
+    })
+  ).current;
+
+  function openUnsafeModal(item: ReviewItem) {
+    translateY.setValue(0);
+    setSelectedUnsafeItem(item);
+    if (item.id) {
+      preloadSubmissionSignedUrls(item.id).catch(() => {});
+    }
+  }
+
+  const displayedList = useMemo(() => {
+    const list = activeTab === 'safe' ? safeReviews : unsafeReviews;
+    return sortReviewsChronologically(list);
+  }, [activeTab, safeReviews, unsafeReviews]);
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -66,7 +438,7 @@ export function ReviewHistoryScreen() {
               size={22}
             />
           </Pressable>
-          <Text style={styles.headerTitle}>Reviewes History</Text>
+          <Text style={styles.headerTitle}>Reviews History</Text>
           <View style={styles.headerPlaceholder} />
         </View>
 
@@ -119,20 +491,18 @@ export function ReviewHistoryScreen() {
           ) : (
             <View style={styles.feed}>
               {displayedList.map((item, index) => {
-                const isUnsafe = item.status === 'unsafe';
+                const isUnsafe = activeTab === 'unsafe';
                 return (
                   <Pressable
-                    accessibilityRole={isUnsafe ? 'button' : 'none'}
+                    accessibilityRole="button"
                     key={item.id}
                     onPress={() => {
-                      if (isUnsafe) {
-                        setSelectedUnsafeItem(item);
-                      }
+                      openUnsafeModal(item);
                     }}
                     style={({ pressed }) => [
                       styles.feedRow,
                       index < displayedList.length - 1 && styles.feedDivider,
-                      isUnsafe && pressed && styles.feedRowPressed,
+                      pressed && styles.feedRowPressed,
                     ]}>
                     <View style={styles.rowHeader}>
                       <View style={styles.identityRow}>
@@ -168,22 +538,22 @@ export function ReviewHistoryScreen() {
                         </View>
                       </View>
                       <Text style={styles.time}>
-                        {item.timeKey
-                          ? t(`internal.reviewItems.${item.timeKey}`, {
-                              defaultValue: item.timeDisplay,
-                            })
-                          : item.timeDisplay}
+                        {formatReviewTime(item)}
                       </Text>
                     </View>
 
                     <View style={styles.detailBlock}>
                       <Text style={styles.location}>
                         {item.location} ·{' '}
-                        {t('internal.reviewItems.workersPhotos', {
-                          photos: item.photos,
-                          workers: item.workers,
-                          defaultValue: `${item.workers} workers · ${item.photos} PPE photos`,
-                        })}
+                        {isUnsafe && item.workerReviews && item.workerReviews.some((w) => w.status === 'unsafe')
+                          ? `${item.workerReviews.filter((w) => w.status === 'unsafe').length} of ${item.workers} workers unsafe`
+                          : !isUnsafe && item.workerReviews && item.workerReviews.some((w) => w.status === 'safe')
+                          ? `${item.workerReviews.filter((w) => w.status === 'safe').length} of ${item.workers} workers safe`
+                          : t('internal.reviewItems.workersPhotos', {
+                              photos: item.photos,
+                              workers: item.workers,
+                              defaultValue: `${item.workers} workers · ${item.photos} PPE photos`,
+                            })}
                       </Text>
 
                       {/* Status Chip */}
@@ -210,23 +580,39 @@ export function ReviewHistoryScreen() {
                             styles.statusText,
                             isUnsafe ? styles.unsafeText : styles.reviewedText,
                           ]}>
-                          {isUnsafe ? 'Unsafe' : 'Reviewed'}
+                          {isUnsafe
+                            ? item.workerReviews && item.workerReviews.some((w) => w.status === 'unsafe')
+                              ? `${item.workerReviews.filter((w) => w.status === 'unsafe').length} Unsafe`
+                              : 'Unsafe'
+                            : item.workerReviews && item.workerReviews.some((w) => w.status === 'safe')
+                            ? `${item.workerReviews.filter((w) => w.status === 'safe').length} Safe`
+                            : 'Reviewed'}
                         </Text>
                       </View>
 
                       {/* Violation Badges for Unsafe Tab */}
-                      {isUnsafe && item.unsafeReasons && item.unsafeReasons.length > 0 && (
+                      {isUnsafe && (
                         <View style={styles.reasonsListRow}>
-                          {item.unsafeReasons.map((r) => (
+                          {(item.unsafeReasons && item.unsafeReasons.length > 0
+                            ? item.unsafeReasons
+                            : Array.from(
+                                new Set(
+                                  (item.workerReviews || [])
+                                    .filter((w) => w.status === 'unsafe')
+                                    .flatMap((w) => w.unsafeReasons || [])
+                                )
+                              )
+                          ).map((r) => (
                             <View key={r} style={styles.reasonTag}>
                               <Text style={styles.reasonTagText}>
                                 {unsafeReasonLabels[r] || r}
                               </Text>
                             </View>
                           ))}
-                          <Text style={styles.viewDetailsPrompt}>Tap to view details ›</Text>
                         </View>
                       )}
+
+                      <Text style={styles.viewDetailsPrompt}>Tap to view details</Text>
                     </View>
                   </Pressable>
                 );
@@ -236,7 +622,14 @@ export function ReviewHistoryScreen() {
         </ScrollView>
 
         {/* Bottom Navigation */}
-        <View style={styles.bottomNav}>
+        <View
+          style={[
+            styles.bottomNav,
+            {
+              paddingBottom: Math.max(insets.bottom, 10),
+              height: 56 + Math.max(insets.bottom, 10),
+            },
+          ]}>
           <Pressable
             accessibilityRole="button"
             onPress={() => router.push('/' as any)}
@@ -290,25 +683,35 @@ export function ReviewHistoryScreen() {
         {/* Unsafe Details Modal: Shows why reviewer marked it unsafe */}
         <Modal
           animationType="slide"
-          onRequestClose={() => setSelectedUnsafeItem(null)}
+          onRequestClose={closeModal}
           transparent={true}
           visible={selectedUnsafeItem !== null}>
           <View style={detailsStyles.overlay}>
             <Pressable
-              onPress={() => setSelectedUnsafeItem(null)}
+              onPress={closeModal}
               style={detailsStyles.backdrop}
             />
 
-            <View style={detailsStyles.container}>
-              {/* Drag Handle */}
-              <View style={detailsStyles.dragHandleContainer}>
+            <Animated.View
+              style={[
+                detailsStyles.container,
+                { transform: [{ translateY }] },
+              ]}>
+              {/* Drag Handle with PanResponder to pull down and dismiss */}
+              <View
+                {...panResponder.panHandlers}
+                style={detailsStyles.dragHandleContainer}>
                 <View style={detailsStyles.dragHandle} />
               </View>
 
-              {/* Modal Header */}
-              <View style={detailsStyles.modalHeader}>
+              {/* Modal Header with PanResponder */}
+              <View
+                {...panResponder.panHandlers}
+                style={detailsStyles.modalHeader}>
                 <View>
-                  <Text style={detailsStyles.modalTitle}>Unsafe Review Details</Text>
+                  <Text style={detailsStyles.modalTitle}>
+                    {activeTab === 'safe' ? 'Safe Review Details' : 'Unsafe Review Details'}
+                  </Text>
                   <Text style={detailsStyles.modalSubtitle}>
                     {selectedUnsafeItem?.vendor} • {selectedUnsafeItem?.teamLead}
                   </Text>
@@ -316,7 +719,7 @@ export function ReviewHistoryScreen() {
                 <Pressable
                   accessibilityLabel="Close"
                   accessibilityRole="button"
-                  onPress={() => setSelectedUnsafeItem(null)}
+                  onPress={closeModal}
                   style={detailsStyles.closeButton}>
                   <Icon
                     color={reviewerColors.textMuted}
@@ -330,101 +733,296 @@ export function ReviewHistoryScreen() {
                 contentContainerStyle={detailsStyles.scrollContent}
                 showsVerticalScrollIndicator={false}>
                 {/* Alert Badge */}
-                <View style={detailsStyles.alertBanner}>
-                  <Icon
-                    color={reviewerColors.errorRed}
-                    name={{ ios: 'exclamationmark.triangle.fill', android: 'warning', web: 'warning' }}
-                    size={20}
-                  />
-                  <View style={detailsStyles.alertTextContainer}>
-                    <Text style={detailsStyles.alertTitle}>Marked as UNSAFE by Reviewer</Text>
-                    <Text style={detailsStyles.alertLocation}>
-                      {selectedUnsafeItem?.location} • {selectedUnsafeItem?.timeDisplay}
-                    </Text>
+                {activeTab === 'unsafe' ? (
+                  <View style={detailsStyles.alertBanner}>
+                    <Icon
+                      color={reviewerColors.errorRed}
+                      name={{ ios: 'exclamationmark.triangle.fill', android: 'warning', web: 'warning' }}
+                      size={20}
+                    />
+                    <View style={detailsStyles.alertTextContainer}>
+                      <Text style={detailsStyles.alertTitle}>Marked as UNSAFE by Reviewer</Text>
+                      <Text style={detailsStyles.alertLocation}>
+                        {selectedUnsafeItem?.location} • {selectedUnsafeItem ? formatReviewDateTime(selectedUnsafeItem) : ''}
+                      </Text>
+                    </View>
                   </View>
-                </View>
+                ) : (
+                  <View style={[detailsStyles.alertBanner, { backgroundColor: 'rgba(35, 134, 54, 0.1)', borderColor: 'rgba(35, 134, 54, 0.25)' }]}>
+                    <Icon
+                      color="#238636"
+                      name={{ ios: 'checkmark.seal.fill', android: 'check_circle', web: 'check_circle' }}
+                      size={20}
+                    />
+                    <View style={detailsStyles.alertTextContainer}>
+                      <Text style={[detailsStyles.alertTitle, { color: '#238636' }]}>Marked as SAFE by Reviewer</Text>
+                      <Text style={detailsStyles.alertLocation}>
+                        {selectedUnsafeItem?.location} • {selectedUnsafeItem ? formatReviewDateTime(selectedUnsafeItem) : ''}
+                      </Text>
+                    </View>
+                  </View>
+                )}
 
-                {/* Reasons Section */}
-                <View style={detailsStyles.section}>
-                  <Text style={detailsStyles.sectionTitle}>IDENTIFIED PPE VIOLATIONS</Text>
-                  <View style={detailsStyles.reasonsGrid}>
-                    {selectedUnsafeItem?.unsafeReasons &&
-                    selectedUnsafeItem.unsafeReasons.length > 0 ? (
-                      selectedUnsafeItem.unsafeReasons.map((r) => {
-                        const iconConfig = reasonIcons[r] || reasonIcons.other;
+                {/* Multiple Workers Stacking with Scroll */}
+                {(() => {
+                  const isSafeTab = activeTab === 'safe';
+                  const workersToDisplay =
+                    selectedUnsafeItem?.workerReviews && selectedUnsafeItem.workerReviews.length > 0
+                      ? (isSafeTab
+                          ? selectedUnsafeItem.workerReviews.filter((w) => w.status === 'safe')
+                          : selectedUnsafeItem.workerReviews.filter((w) => w.status === 'unsafe'))
+                      : [
+                          {
+                            sequenceNo: 1,
+                            workerName: 'Worker 1',
+                            status: (isSafeTab ? 'safe' : 'unsafe') as any,
+                            unsafeReasons: !isSafeTab ? (selectedUnsafeItem?.unsafeReasons || ['helmet']) : [],
+                            otherReasonText: !isSafeTab ? selectedUnsafeItem?.otherReasonText : undefined,
+                            frontUri: null,
+                            backUri: null,
+                            frontDriveId: null,
+                            backDriveId: null,
+                          },
+                        ];
+
+                  return (
+                    <View style={{ gap: 16 }}>
+                      {workersToDisplay.map((worker, wIdx) => {
+                        const isWorkerUnsafe = worker.status === 'unsafe';
+                        const workerTitle = `${selectedUnsafeItem?.vendor || 'Vendor'} • Worker #${worker.sequenceNo}`;
+
                         return (
-                          <View key={r} style={detailsStyles.reasonItem}>
-                            <View style={detailsStyles.reasonIconBox}>
-                              <Icon
-                                color={reviewerColors.errorRed}
-                                name={iconConfig as any}
-                                size={18}
-                              />
+                          <View
+                            key={worker.sequenceNo || wIdx}
+                            style={detailsStyles.workerCardContainer}>
+                            {/* Worker Header Card */}
+                            <View style={detailsStyles.workerHeaderRow}>
+                              <View style={detailsStyles.workerBadge}>
+                                <Text style={detailsStyles.workerBadgeText}>
+                                  WORKER #{worker.sequenceNo}
+                                </Text>
+                              </View>
+                              <View style={[
+                                detailsStyles.workerVerdictChip,
+                                !isWorkerUnsafe && { backgroundColor: 'rgba(35, 134, 54, 0.1)' }
+                              ]}>
+                                <Icon
+                                  color={isWorkerUnsafe ? reviewerColors.errorRed : '#238636'}
+                                  name={
+                                    isWorkerUnsafe
+                                      ? { ios: 'xmark.circle.fill', android: 'cancel', web: 'cancel' }
+                                      : { ios: 'checkmark.circle.fill', android: 'check_circle', web: 'check_circle' }
+                                  }
+                                  size={14}
+                                />
+                                <Text style={[
+                                  detailsStyles.workerVerdictText,
+                                  !isWorkerUnsafe && { color: '#238636' }
+                                ]}>
+                                  {isWorkerUnsafe ? 'UNSAFE' : 'SAFE'}
+                                </Text>
+                              </View>
                             </View>
-                            <Text style={detailsStyles.reasonItemText}>
-                              {unsafeReasonLabels[r] || r}
-                            </Text>
+
+                            {/* Reasons Section if unsafe */}
+                            {isWorkerUnsafe && (
+                              <View style={detailsStyles.section}>
+                                <Text style={detailsStyles.sectionTitle}>
+                                  IDENTIFIED PPE VIOLATIONS
+                                </Text>
+                                <View style={detailsStyles.reasonsGrid}>
+                                  {worker.unsafeReasons && worker.unsafeReasons.length > 0 ? (
+                                    worker.unsafeReasons.map((r) => {
+                                      const iconConfig = reasonIcons[r] || reasonIcons.other;
+                                      return (
+                                        <View key={r} style={detailsStyles.reasonItem}>
+                                          <View style={detailsStyles.reasonIconBox}>
+                                            <Icon
+                                              color={reviewerColors.errorRed}
+                                              name={iconConfig as any}
+                                              size={18}
+                                            />
+                                          </View>
+                                          <Text style={detailsStyles.reasonItemText}>
+                                            {unsafeReasonLabels[r] || r}
+                                          </Text>
+                                        </View>
+                                      );
+                                    })
+                                  ) : (
+                                    <Text style={detailsStyles.noReasonsText}>
+                                      PPE non-compliance identified during visual inspection.
+                                    </Text>
+                                  )}
+                                </View>
+                              </View>
+                            )}
+
+                            {/* Other reason note if present */}
+                            {isWorkerUnsafe && worker.otherReasonText ? (
+                              <View style={detailsStyles.section}>
+                                <Text style={detailsStyles.sectionTitle}>
+                                  REVIEWER NOTE / DESCRIPTION
+                                </Text>
+                                <View style={detailsStyles.notesBox}>
+                                  <Text style={detailsStyles.notesText}>
+                                    "{worker.otherReasonText}"
+                                  </Text>
+                                </View>
+                              </View>
+                            ) : null}
+
+                            {/* Inspection Photos Preview */}
+                            <View style={detailsStyles.section}>
+                              <Text style={detailsStyles.sectionTitle}>INSPECTION PHOTOS</Text>
+                              <View style={detailsStyles.photosRow}>
+                                <HistoryInspectionPhoto
+                                  badgeLabel="FRONT"
+                                  fileIdOrUri={worker.frontUri}
+                                  driveId={worker.frontDriveId}
+                                  submissionId={selectedUnsafeItem?.id}
+                                  workerSequenceNo={worker.sequenceNo}
+                                  fallbackAsset={null}
+                                  workerTitle={workerTitle}
+                                  onPressZoom={openZoomModal}
+                                />
+                                <HistoryInspectionPhoto
+                                  badgeLabel="BACK"
+                                  fileIdOrUri={worker.backUri}
+                                  driveId={worker.backDriveId}
+                                  submissionId={selectedUnsafeItem?.id}
+                                  workerSequenceNo={worker.sequenceNo}
+                                  fallbackAsset={null}
+                                  workerTitle={workerTitle}
+                                  onPressZoom={openZoomModal}
+                                />
+                              </View>
+                            </View>
                           </View>
                         );
-                      })
-                    ) : (
-                      <Text style={detailsStyles.noReasonsText}>
-                        PPE non-compliance identified during visual inspection.
-                      </Text>
-                    )}
-                  </View>
-                </View>
-
-                {/* Other reason note if present */}
-                {selectedUnsafeItem?.otherReasonText ? (
-                  <View style={detailsStyles.section}>
-                    <Text style={detailsStyles.sectionTitle}>REVIEWER NOTE / DESCRIPTION</Text>
-                    <View style={detailsStyles.notesBox}>
-                      <Text style={detailsStyles.notesText}>
-                        "{selectedUnsafeItem.otherReasonText}"
-                      </Text>
+                      })}
                     </View>
-                  </View>
-                ) : null}
-
-                {/* Inspection Photos Preview */}
-                <View style={detailsStyles.section}>
-                  <Text style={detailsStyles.sectionTitle}>INSPECTION PHOTOS</Text>
-                  <View style={detailsStyles.photosRow}>
-                    <View style={detailsStyles.photoCard}>
-                      <View style={detailsStyles.photoBadge}>
-                        <Text style={detailsStyles.photoBadgeText}>FRONT</Text>
-                      </View>
-                      <Image
-                        contentFit="cover"
-                        source={assets.fieldUnsafeCheck}
-                        style={detailsStyles.photoImg}
-                      />
-                    </View>
-                    <View style={detailsStyles.photoCard}>
-                      <View style={detailsStyles.photoBadge}>
-                        <Text style={detailsStyles.photoBadgeText}>BACK</Text>
-                      </View>
-                      <Image
-                        contentFit="cover"
-                        source={assets.captureRecentPhoto}
-                        style={detailsStyles.photoImg}
-                      />
-                    </View>
-                  </View>
-                </View>
+                  );
+                })()}
               </ScrollView>
+            </Animated.View>
+          </View>
+        </Modal>
 
-              {/* Close Footer Button */}
-              <View style={detailsStyles.modalFooter}>
+        {/* Full-Screen Image Zoom Inspection Modal */}
+        <Modal
+          animationType="fade"
+          onRequestClose={closeZoomModal}
+          transparent={true}
+          visible={zoomModalVisible}>
+          <View style={zoomModalStyles.overlay}>
+            {/* Safe Header */}
+            <SafeAreaView edges={['top']} style={zoomModalStyles.safeHeader}>
+              <View style={zoomModalStyles.header}>
+                <View style={zoomModalStyles.headerTitleContainer}>
+                  <Text numberOfLines={1} style={zoomModalStyles.headerTitle}>
+                    {zoomedImage?.title || 'Inspect Image'}
+                  </Text>
+                  <Text style={zoomModalStyles.headerSubtitle}>
+                    Pinch or use buttons below to zoom
+                  </Text>
+                </View>
                 <Pressable
+                  accessibilityLabel="Close image view"
                   accessibilityRole="button"
-                  onPress={() => setSelectedUnsafeItem(null)}
-                  style={detailsStyles.dismissButton}>
-                  <Text style={detailsStyles.dismissButtonText}>Dismiss</Text>
+                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  onPress={closeZoomModal}
+                  style={({ pressed }) => [
+                    zoomModalStyles.closeButton,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Icon
+                    color="#ffffff"
+                    name={{ ios: 'xmark', android: 'close', web: 'close' }}
+                    size={20}
+                    weight="bold"
+                  />
                 </Pressable>
               </View>
-            </View>
+            </SafeAreaView>
+
+            {/* Zoomable Image View */}
+            <ScrollView
+              bounces={false}
+              contentContainerStyle={zoomModalStyles.scrollContent}
+              maximumZoomScale={4}
+              minimumZoomScale={1}
+              showsHorizontalScrollIndicator={false}
+              showsVerticalScrollIndicator={false}
+              style={zoomModalStyles.scrollArea}>
+              {zoomedImage?.source && (
+                <Animated.View
+                  style={{
+                    transform: [{ scale: zoomScale }],
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}>
+                  <Image
+                    cachePolicy="memory-disk"
+                    contentFit="contain"
+                    source={zoomedImage.source}
+                    style={zoomModalStyles.zoomedImage}
+                  />
+                </Animated.View>
+              )}
+            </ScrollView>
+
+            {/* Bottom Controls Bar */}
+            <SafeAreaView edges={['bottom']} style={zoomModalStyles.safeFooter}>
+              <View style={zoomModalStyles.zoomControlsBar}>
+                <Pressable
+                  accessibilityLabel="Zoom Out"
+                  accessibilityRole="button"
+                  disabled={zoomScale <= 1}
+                  onPress={handleZoomOut}
+                  style={({ pressed }) => [
+                    zoomModalStyles.controlBtn,
+                    zoomScale <= 1 && zoomModalStyles.controlBtnDisabled,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Icon
+                    color="#ffffff"
+                    name={{ ios: 'minus.magnifyingglass', android: 'zoom_out', web: 'zoom_out' }}
+                    size={20}
+                  />
+                </Pressable>
+
+                <Pressable
+                  accessibilityLabel="Reset Zoom"
+                  accessibilityRole="button"
+                  onPress={handleResetZoom}
+                  style={({ pressed }) => [
+                    zoomModalStyles.resetBtn,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Text style={zoomModalStyles.resetText}>
+                    {Math.round(zoomScale * 100)}%
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityLabel="Zoom In"
+                  accessibilityRole="button"
+                  disabled={zoomScale >= 4}
+                  onPress={handleZoomIn}
+                  style={({ pressed }) => [
+                    zoomModalStyles.controlBtn,
+                    zoomScale >= 4 && zoomModalStyles.controlBtnDisabled,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Icon
+                    color="#ffffff"
+                    name={{ ios: 'plus.magnifyingglass', android: 'zoom_in', web: 'zoom_in' }}
+                    size={20}
+                  />
+                </Pressable>
+              </View>
+            </SafeAreaView>
           </View>
         </Modal>
       </View>
@@ -650,7 +1248,7 @@ const styles = StyleSheet.create({
     color: reviewerColors.primary,
     fontSize: 12,
     fontWeight: '600',
-    marginLeft: 4,
+    marginTop: 6,
   },
   emptyState: {
     alignItems: 'center',
@@ -673,14 +1271,15 @@ const styles = StyleSheet.create({
     borderTopColor: reviewerColors.outlineVariant,
     borderTopWidth: 1,
     flexDirection: 'row',
-    height: 64,
     justifyContent: 'space-around',
     alignItems: 'center',
-    paddingHorizontal: 12,
+    paddingHorizontal: 8,
   },
   navItem: {
     alignItems: 'center',
+    flex: 1,
     justifyContent: 'center',
+    marginHorizontal: 2,
     paddingVertical: 4,
   },
   navPressed: {
@@ -690,8 +1289,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: '#64a1fe',
     borderRadius: 999,
+    flex: 1,
     justifyContent: 'center',
-    paddingHorizontal: 20,
+    marginHorizontal: 2,
     paddingVertical: 4,
   },
   navText: {
@@ -712,36 +1312,43 @@ const styles = StyleSheet.create({
 
 const detailsStyles = StyleSheet.create({
   overlay: {
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    backgroundColor: 'transparent',
     flex: 1,
     justifyContent: 'flex-end',
   },
   backdrop: {
     ...StyleSheet.absoluteFill,
+    backgroundColor: 'transparent',
   },
   container: {
+    alignSelf: 'center',
     backgroundColor: '#ffffff',
+    borderColor: '#e5e7eb',
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
+    borderWidth: 1,
+    borderBottomWidth: 0,
+    elevation: 20,
     maxHeight: '80%',
-    width: '100%',
     maxWidth: 448,
-    alignSelf: 'center',
-    shadowColor: '#000',
+    paddingBottom: 24,
+    shadowColor: '#000000',
     shadowOffset: { width: 0, height: -4 },
     shadowOpacity: 0.15,
-    shadowRadius: 10,
-    elevation: 8,
+    shadowRadius: 12,
+    width: '100%',
   },
   dragHandleContainer: {
     alignItems: 'center',
-    paddingVertical: 10,
+    justifyContent: 'center',
+    paddingVertical: 14,
+    width: '100%',
   },
   dragHandle: {
-    backgroundColor: '#d1d5db',
-    borderRadius: 2,
-    height: 4,
-    width: 40,
+    backgroundColor: '#cbd5e1',
+    borderRadius: 999,
+    height: 5,
+    width: 48,
   },
   modalHeader: {
     borderBottomColor: '#f3f4f6',
@@ -791,6 +1398,53 @@ const detailsStyles = StyleSheet.create({
     color: '#7f1d1d',
     fontSize: 12,
     marginTop: 2,
+  },
+  workerCardContainer: {
+    backgroundColor: '#ffffff',
+    borderColor: '#e5e7eb',
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 14,
+    gap: 12,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.05,
+    shadowRadius: 2,
+    elevation: 1,
+  },
+  workerHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    borderBottomWidth: 1,
+    borderBottomColor: '#f3f4f6',
+    paddingBottom: 8,
+  },
+  workerBadge: {
+    backgroundColor: '#f3f4f6',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  workerBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#374151',
+    letterSpacing: 0.5,
+  },
+  workerVerdictChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#fef2f2',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  workerVerdictText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#ba1a1a',
   },
   section: {
     gap: 8,
@@ -874,23 +1528,121 @@ const detailsStyles = StyleSheet.create({
     height: '100%',
     width: '100%',
   },
-  modalFooter: {
-    borderTopColor: '#f3f4f6',
-    borderTopWidth: 1,
-    paddingHorizontal: 20,
-    paddingTop: 12,
-    paddingBottom: 20,
-  },
-  dismissButton: {
+  photoPlaceholder: {
     alignItems: 'center',
-    backgroundColor: '#f3f4f6',
-    borderRadius: 10,
-    height: 46,
+    flex: 1,
+    justifyContent: 'center',
+    gap: 4,
+  },
+  photoPlaceholderText: {
+    color: '#6b7280',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  photoLoadingOverlay: {
+    ...StyleSheet.absoluteFill,
+    alignItems: 'center',
+    backgroundColor: 'rgba(243, 244, 246, 0.7)',
     justifyContent: 'center',
   },
-  dismissButtonText: {
-    color: '#374151',
-    fontSize: 15,
+  photoZoomBadge: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    borderRadius: 12,
+    bottom: 6,
+    height: 24,
+    justifyContent: 'center',
+    position: 'absolute',
+    right: 6,
+    width: 24,
+  },
+});
+
+const zoomModalStyles = StyleSheet.create({
+  overlay: {
+    backgroundColor: '#000000',
+    flex: 1,
+  },
+  safeHeader: {
+    backgroundColor: 'rgba(0, 0, 0, 0.85)',
+    zIndex: 20,
+  },
+  header: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+  },
+  headerTitleContainer: {
+    flex: 1,
+    paddingRight: 12,
+  },
+  headerTitle: {
+    color: '#ffffff',
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  headerSubtitle: {
+    color: 'rgba(255, 255, 255, 0.65)',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  closeButton: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    borderRadius: 18,
+    height: 36,
+    justifyContent: 'center',
+    width: 36,
+  },
+  scrollArea: {
+    flex: 1,
+  },
+  scrollContent: {
+    alignItems: 'center',
+    flex: 1,
+    justifyContent: 'center',
+  },
+  zoomedImage: {
+    height: SCREEN_HEIGHT * 0.72,
+    width: SCREEN_WIDTH,
+  },
+  safeFooter: {
+    backgroundColor: 'rgba(0, 0, 0, 0.85)',
+  },
+  zoomControlsBar: {
+    alignItems: 'center',
+    alignSelf: 'center',
+    backgroundColor: 'rgba(30, 30, 30, 0.9)',
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    borderRadius: 24,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 16,
+    marginTop: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 6,
+  },
+  controlBtn: {
+    alignItems: 'center',
+    borderRadius: 16,
+    height: 34,
+    justifyContent: 'center',
+    width: 34,
+  },
+  controlBtnDisabled: {
+    opacity: 0.35,
+  },
+  resetBtn: {
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  resetText: {
+    color: '#ffffff',
+    fontSize: 13,
     fontWeight: '600',
   },
 });

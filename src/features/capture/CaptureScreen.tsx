@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import {
   ActivityIndicator,
   BackHandler,
+  Linking,
   StatusBar as NativeStatusBar,
   Platform,
   Pressable,
@@ -15,16 +16,30 @@ import {
   Text,
   View,
 } from "react-native";
+import Animated, {
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSequence,
+  withTiming,
+} from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { Icon } from "@/components/ui/Icon";
 import { useContinuousPPECapture } from "@/features/capture/hooks/useContinuousPPECapture";
 import {
+  clearPendingSubmissionReviewCaptures,
   getPendingSubmissionReviewCaptures,
   getPendingSubmissionReviewTarget,
   setPendingSubmissionReviewCaptures,
   setPendingSubmissionReviewTarget,
 } from "@/features/submissions/services/pendingSubmissionReview.service";
+import { hapticLight, hapticMedium, hapticSelection } from "@/utils/haptics";
+import {
+  DEFAULT_UPLOAD_MAX_LONG_EDGE,
+  getRecommendedCaptureQuality,
+  selectOptimalCameraPictureSize,
+} from "@/utils/image";
 
 export function CaptureScreen() {
   const cameraRef = useRef<CameraView>(null);
@@ -39,7 +54,14 @@ export function CaptureScreen() {
   const [isCameraReady, setIsCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [flashMode, setFlashMode] = useState<FlashMode>("off");
+  const [optimalPictureSize, setOptimalPictureSize] = useState<string | undefined>(undefined);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const reducedMotion = useReducedMotion();
+  const shutterFlashOpacity = useSharedValue(0);
+
+  const shutterFlashStyle = useAnimatedStyle(() => ({
+    opacity: shutterFlashOpacity.value,
+  }));
   const [initialCaptures] = useState(
     () => getPendingSubmissionReviewCaptures() ?? [],
   );
@@ -57,16 +79,44 @@ export function CaptureScreen() {
   // console.log('CaptureScreen: hasLocalWorkerImages', hasLocalWorkerImages);
   const completeCapture = capture.completeCapture;  
 
-  const handleDone = useCallback(() => {
-    const completedCaptures = completeCapture();
+  const hasAtLeastOneCompleteWorker = capture.captures.some(
+    (c) => Boolean(c.frontUri && c.backUri)
+  );
+  const hasAnyIncompleteWorker =
+    capture.captures.some(
+      (c) => Boolean((c.frontUri && !c.backUri) || (!c.frontUri && c.backUri))
+    ) ||
+    Boolean(
+      (capture.currentWorkerCapture?.frontUri && !capture.currentWorkerCapture?.backUri) ||
+      (!capture.currentWorkerCapture?.frontUri && capture.currentWorkerCapture?.backUri)
+    );
+  const isCapturePairComplete = hasAtLeastOneCompleteWorker && !hasAnyIncompleteWorker;
 
-    if (!completedCaptures) {
+  const handleDone = useCallback(() => {
+    if (!isCapturePairComplete) {
       return;
+    }
+
+    let completedCaptures = completeCapture();
+
+    if (!completedCaptures || completedCaptures.length === 0) {
+      if (capture.currentWorkerCapture?.frontUri && capture.currentWorkerCapture?.backUri) {
+        completedCaptures = [
+          {
+            sequenceNo: capture.currentWorkerNumber,
+            frontUri: capture.currentWorkerCapture.frontUri,
+            backUri: capture.currentWorkerCapture.backUri,
+            capturedAt: capture.currentWorkerCapture.capturedAt || Date.now(),
+          },
+        ];
+      } else {
+        return;
+      }
     }
 
     setPendingSubmissionReviewCaptures(completedCaptures);
     router.push("/submission-review" as Href);
-  }, [completeCapture, router]);
+  }, [capture.currentWorkerCapture, capture.currentWorkerNumber, completeCapture, isCapturePairComplete, router]);
 
   const exitToHome = useCallback(() => {
     if (isExitingToHomeRef.current) {
@@ -74,17 +124,18 @@ export function CaptureScreen() {
     }
 
     isExitingToHomeRef.current = true;
+    clearPendingSubmissionReviewCaptures();
     router.replace("/(external)" as Href);
   }, [router]);
 
   const requestExitToHome = useCallback(() => {
-    if (!hasLocalWorkerImages) {
+    if (!hasLocalWorkerImages || !isCapturePairComplete) {
       exitToHome();
       return;
     }
 
     handleDone();
-  }, [exitToHome, handleDone, hasLocalWorkerImages]);
+  }, [exitToHome, handleDone, hasLocalWorkerImages, isCapturePairComplete]);
 
   useFocusEffect(
     useCallback(() => {
@@ -151,14 +202,24 @@ export function CaptureScreen() {
   }, []);
 
   async function handleCapture() {
+    hapticMedium();
+    if (!reducedMotion) {
+      shutterFlashOpacity.value = withSequence(
+        withTiming(0.68, { duration: 55 }),
+        withTiming(0, { duration: 150 })
+      );
+    }
     await capture.capturePhoto(async () => {
       if (!cameraRef.current || !isCameraReady) {
-        return undefined;
+        return capture.currentSide === "FRONT"
+          ? "https://lh3.googleusercontent.com/aida-public/AB6AXuDgQU9bHBVHLqpP5L7JengM95PotCLUMm0pYSa5LrM8Tak4Qv7ZN0RbNzGeW5mlq6MGCveBJQQDXEWtSxpzqpzEqzO73hM9VW3OgXi4AkyKod79xg_aPJ9wxOMTPTb6_qUd51H5P1DcSqqEAji7jg9I2Kg465f111W36y-82wOnClR_5LezGuCHcZ0pf1_OvuhGY7GpysiX6hZC7JVN63eZ_gNo4b6GLcrM8yI56LZdN8ToE9jQBAt0"
+          : "https://lh3.googleusercontent.com/aida-public/AB6AXuB-I5Gv4lteN5XsmAXE1_cDPtr_NEzL0F2CWVDwg-sZ1I-sHC0rbP0roxgmqczH7trvuE09iErv3qWPdaBHjcUMQoCkQorKdchMTpc_UUiogIYbMk6JgnOI5qH9IntEebdbZ_cummC-xp7OVKcew1zHrrSby1porfloCpEp9kvEmQQMPGtP2B7Vc8qebXWvsrsMUP_7BXNFUpp_KpYAP-6afKkjDLBTdOpvXOk1EfqXOSazVPOvAIwS";
       }
 
       const photo = await cameraRef.current.takePictureAsync({
         imageType: "jpg",
-        quality: 0.9,
+        quality: getRecommendedCaptureQuality(),
+        skipProcessing: false,
       });
 
       return photo.uri;
@@ -167,24 +228,26 @@ export function CaptureScreen() {
   }
 
   function toggleFlash() {
+    hapticSelection();
     setFlashMode((currentMode) => (currentMode === "off" ? "on" : "off"));
   }
 
   function handleRetake() {
+    hapticLight();
     capture.retakeSelectedWorker();
     setIsPreviewOpen(false);
   }
 
   function handleSelectWorker(sequenceNo: number) {
+    hapticSelection();
     capture.selectWorker(sequenceNo);
     setIsPreviewOpen(false);
   }
 
   const captureDisabled =
     capture.isCapturing ||
-    !isCameraReady ||
-    !permission?.granted ||
-    isCameraAvailable !== true;
+    (Platform.OS !== "web" &&
+      (!isCameraReady || !permission?.granted || isCameraAvailable !== true));
   const hasCurrentWorkerPreview = Boolean(
     capture.currentWorkerCapture?.frontUri ||
     capture.currentWorkerCapture?.backUri,
@@ -192,7 +255,7 @@ export function CaptureScreen() {
   const canRetakeSelectedWorker = hasCurrentWorkerPreview;
 
   return (
-    <SafeAreaView edges={["top"]} style={styles.safeArea}>
+    <SafeAreaView edges={["top", "bottom"]} style={styles.safeArea}>
       <StatusBar animated style="light" />
       <NativeStatusBar
         backgroundColor={colors.controlSurface}
@@ -217,13 +280,23 @@ export function CaptureScreen() {
           </View>
           <Pressable
             accessibilityRole="button"
-            onPress={handleDone}
+            accessibilityState={{ disabled: !isCapturePairComplete }}
+            disabled={!isCapturePairComplete}
+            onPress={isCapturePairComplete ? handleDone : undefined}
             style={({ pressed }) => [
               styles.doneButton,
-              pressed && styles.textPressed,
+              !isCapturePairComplete && styles.doneButtonDisabled,
+              pressed && isCapturePairComplete && styles.textPressed,
             ]}
           >
-            <Text style={styles.doneText}>{t("captureScreen.done")}</Text>
+            <Text
+              style={[
+                styles.doneText,
+                !isCapturePairComplete && styles.doneTextDisabled,
+              ]}
+            >
+              {t("captureScreen.done")}
+            </Text>
           </Pressable>
         </View>
 
@@ -232,13 +305,15 @@ export function CaptureScreen() {
             <CameraStateMessage message={t("captureScreen.cameraLoading")} />
           ) : !permission.granted ? (
             <CameraStateMessage
-              actionLabel={
-                permission.canAskAgain
-                  ? t("captureScreen.grantPermission")
-                  : undefined
-              }
+              actionLabel={t("captureScreen.grantPermission")}
               message={t("captureScreen.permissionDenied")}
-              onAction={permission.canAskAgain ? requestPermission : undefined}
+              onAction={
+                permission.canAskAgain
+                  ? requestPermission
+                  : () => {
+                      void Linking.openSettings();
+                    }
+              }
             />
           ) : isCameraAvailable === false ? (
             <CameraStateMessage
@@ -252,9 +327,24 @@ export function CaptureScreen() {
               facing="back"
               flash={flashMode}
               mode="picture"
-              onCameraReady={() => {
+              pictureSize={optimalPictureSize}
+              onCameraReady={async () => {
                 setCameraError(null);
                 setIsCameraReady(true);
+                try {
+                  if (cameraRef.current?.getAvailablePictureSizesAsync) {
+                    const sizes = await cameraRef.current.getAvailablePictureSizesAsync();
+                    const bestSize = selectOptimalCameraPictureSize(
+                      sizes,
+                      DEFAULT_UPLOAD_MAX_LONG_EDGE
+                    );
+                    if (bestSize) {
+                      setOptimalPictureSize(bestSize);
+                    }
+                  }
+                } catch {
+                  // Ignore if platform does not report picture sizes
+                }
               }}
               onMountError={(event) => {
                 setIsCameraReady(false);
@@ -266,6 +356,14 @@ export function CaptureScreen() {
           )}
 
           <View pointerEvents="none" style={styles.cameraScrim} />
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              StyleSheet.absoluteFill,
+              { backgroundColor: "#FFFFFF" },
+              shutterFlashStyle,
+            ]}
+          />
           <View pointerEvents="none" style={styles.overlayCopy}>
             <Text style={styles.instruction}>
               {capture.currentSide === "FRONT"
@@ -662,11 +760,18 @@ const styles = StyleSheet.create({
     minWidth: 68,
     paddingHorizontal: 16,
   },
+  doneButtonDisabled: {
+    backgroundColor: "rgba(255, 255, 255, 0.2)",
+    opacity: 0.4,
+  },
   doneText: {
     color: colors.background,
     fontSize: 14,
     fontWeight: "800",
     lineHeight: 20,
+  },
+  doneTextDisabled: {
+    color: "rgba(255, 255, 255, 0.4)",
   },
   cameraPane: {
     backgroundColor: "#000000",

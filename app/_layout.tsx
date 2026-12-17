@@ -1,10 +1,22 @@
 import '@/i18n';
 
+import React, { useEffect } from 'react';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { View } from 'react-native';
+import { LogBox, View } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { LanguageProvider, useLanguage } from '@/hooks/useLanguage';
+import { RealtimeNotificationBanner } from '@/components/common/RealtimeNotificationBanner';
+import {
+  initializeRealtimeNotifications,
+  requestNotificationPermission,
+} from '@/services/notifications/notification.service';
+
+LogBox.ignoreLogs([
+  "Response.blob() is using React Native's Blob",
+  "[expo-notifications] Push notifications (remote notifications) are unavailable in Expo Go",
+]);
 
 export const unstable_settings = {
   initialRouteName: 'index',
@@ -24,14 +36,23 @@ function RootNavigator() {
         <Stack.Screen name="settings" />
       </Stack>
       <StatusBar style="auto" />
+      <RealtimeNotificationBanner />
     </View>
   );
 }
 
 export default function RootLayout() {
+  useEffect(() => {
+    // Request system / browser notification permission on initial load for OS popup support
+    void requestNotificationPermission();
+    void initializeRealtimeNotifications();
+  }, []);
+
   return (
-    <LanguageProvider>
-      <RootNavigator />
-    </LanguageProvider>
+    <SafeAreaProvider>
+      <LanguageProvider>
+        <RootNavigator />
+      </LanguageProvider>
+    </SafeAreaProvider>
   );
 }

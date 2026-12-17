@@ -3,23 +3,88 @@ import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Icon } from '@/components/ui/Icon';
 import { assets } from '@/constants/assets';
+import { useAuth } from '@/hooks/useAuth';
+import { AuthUser } from '@/features/auth/types';
+import { authStore, updateAuthUser } from '@/stores/auth.store';
+import { getProfilePictureUri } from '@/services/storage';
+import { submissionCoordinator } from '@/services/submission-coordination/submission-coordinator';
+import { cacheImage } from '@/utils/image';
 
 type EditableField = 'fullName' | 'phoneNumber' | 'email';
+
+async function resolveDatabaseUserId(currentUser: any): Promise<number> {
+  if (typeof currentUser?.id === 'number' && currentUser.id > 0) {
+    return currentUser.id;
+  }
+  try {
+    const { supabase } = require('@/services/supabase/client');
+    if (supabase) {
+      if (currentUser?.phone) {
+        const { data: byPhone } = await supabase.from('users').select('id').eq('phone', currentUser.phone).maybeSingle();
+        if (byPhone?.id) return Number(byPhone.id);
+      }
+      if (currentUser?.email) {
+        const { data: byEmail } = await supabase.from('users').select('id').ilike('email', currentUser.email).maybeSingle();
+        if (byEmail?.id) return Number(byEmail.id);
+      }
+      const category = currentUser?.category || (currentUser?.role === 'reviewer' ? 'INTERNAL' : 'EXTERNAL');
+      const { data: byCat } = await supabase.from('users').select('id').eq('category', category).limit(1).maybeSingle();
+      if (byCat?.id) return Number(byCat.id);
+
+      const { data: anyUser } = await supabase.from('users').select('id').limit(1).maybeSingle();
+      if (anyUser?.id) return Number(anyUser.id);
+    }
+  } catch (err) {
+    console.warn('[ProfileScreen] resolveDatabaseUserId error:', err);
+  }
+  return 1;
+}
 
 export function ProfileScreen() {
   const router = useRouter();
   const { t } = useTranslation('settings');
-  const [profileImage, setProfileImage] = useState<string | null>(null);
-  const [fullName, setFullName] = useState('Mahmud Hasan');
-  const [phoneNumber, setPhoneNumber] = useState('+880 1712 345678');
-  const [email, setEmail] = useState('mahmud@example.com');
+  const { user } = useAuth();
+  const activeUserId = typeof user?.id === 'number' ? user.id : 1;
+
+  const [profileImage, setProfileImage] = useState<string | null>(user?.profilePictureUrl || null);
+  const [fullName, setFullName] = useState(user?.name || '');
+  const [phoneNumber, setPhoneNumber] = useState(user?.phone || '');
+  const [email, setEmail] = useState(user?.email || '');
   const [focusedField, setFocusedField] = useState<EditableField | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFullName(user?.name || '');
+    setPhoneNumber(user?.phone || '');
+    setEmail(user?.email || '');
+    setProfileImage(user?.profilePictureUrl || null);
+  }, [user]);
+
+  useEffect(() => {
+    if (user?.profilePictureUrl) {
+      setProfileImage(user.profilePictureUrl);
+      return;
+    }
+    if (!user?.id) {
+      setProfileImage(null);
+      return;
+    }
+    resolveDatabaseUserId(user).then((dbUid) => {
+      getProfilePictureUri(dbUid)
+        .then((cachedUri) => {
+          setProfileImage(cachedUri);
+          if (cachedUri && authStore.user && !authStore.user.profilePictureUrl) {
+            authStore.setProfilePictureUrl(cachedUri);
+          }
+        })
+        .catch(() => setProfileImage(null));
+    });
+  }, [user, activeUserId]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -34,13 +99,97 @@ export function ProfileScreen() {
       quality: 1,
     });
 
-    if (!result.canceled) {
-      setProfileImage(result.assets[0].uri);
+    if (!result.canceled && result.assets[0]?.uri) {
+      const pickedUri = result.assets[0].uri;
+      setProfileImage(pickedUri);
+      authStore.setProfilePictureUrl(pickedUri);
+
+      try {
+        const targetUserId = await resolveDatabaseUserId(user);
+        const res = await submissionCoordinator.uploadAvatar({
+          userId: targetUserId,
+          localUri: pickedUri,
+          cleanOldAvatar: true,
+        });
+
+        if (res.status === 'COMPLETE_SUCCESS' && res.data?.storagePath) {
+          cacheImage(res.data.storagePath, pickedUri, { isSensitive: true }).catch(() => {});
+          cacheImage(`user_avatar_${targetUserId}`, pickedUri, { isSensitive: true }).catch(() => {});
+
+          try {
+            const { supabaseStorageService } = require('@/services/storage/supabase-storage.client');
+            const signed = await supabaseStorageService.createSignedUrl('avatars', res.data.storagePath, 86400 * 7);
+            const signedUrl = typeof signed === 'string' ? signed : signed?.signedUrl;
+            if (signedUrl && typeof signedUrl === 'string' && signedUrl.startsWith('http')) {
+              authStore.setProfilePictureUrl(signedUrl);
+              setProfileImage(signedUrl);
+            }
+          } catch {}
+
+          setToastMessage(t('profileScreen.saveSuccess'));
+        } else if (res.error) {
+          console.warn('[ProfileScreen] Avatar upload failed:', res.error);
+        }
+      } catch (err) {
+        console.warn('[ProfileScreen] Profile image upload error:', err);
+      }
     }
   }
 
-  function handleSave() {
-    console.log('Profile saved:', { fullName, phoneNumber, email, profileImage });
+  async function handleSave() {
+    const trimmedName = fullName.trim();
+    const trimmedPhone = phoneNumber.trim();
+    const trimmedEmail = email.trim();
+
+    if (!trimmedName) {
+      Alert.alert('Required Field', 'Full name cannot be empty.');
+      return;
+    }
+    if (!trimmedPhone) {
+      Alert.alert('Required Field', 'Phone number cannot be empty.');
+      return;
+    }
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      Alert.alert('Invalid Email', 'Please enter a valid email address.');
+      return;
+    }
+
+    const baseUser: Partial<AuthUser> = authStore.user || user || {
+      id: 1,
+      role: 'reviewer',
+      category: 'INTERNAL',
+    };
+
+    const updatedUser: AuthUser = {
+      ...(baseUser as AuthUser),
+      name: trimmedName,
+      phone: trimmedPhone,
+      email: trimmedEmail,
+      profilePictureUrl: profileImage || (baseUser as AuthUser).profilePictureUrl,
+    };
+
+    authStore.user = updatedUser;
+    updateAuthUser(updatedUser);
+
+    try {
+      const targetUserId = await resolveDatabaseUserId(updatedUser);
+      const { supabase } = require('@/services/supabase/client');
+      if (supabase && targetUserId) {
+        await supabase
+          .from('users')
+          .update({
+            name: trimmedName,
+            phone: trimmedPhone,
+            email: trimmedEmail,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', targetUserId);
+      }
+    } catch (dbErr) {
+      console.warn('[ProfileScreen] Database user update error:', dbErr);
+    }
+
+    console.log('Profile saved:', { fullName: trimmedName, phoneNumber: trimmedPhone, email: trimmedEmail, profileImage });
     setToastMessage(t('profileScreen.saveSuccess'));
   }
 
@@ -74,11 +223,19 @@ export function ProfileScreen() {
 
           <View style={styles.profileSection}>
             <View style={styles.avatarWrapper}>
-              <Image
-                contentFit="cover"
-                source={profileImage ? { uri: profileImage } : assets.ehsProfile}
-                style={styles.avatar}
-              />
+              {profileImage ? (
+                <Image
+                  contentFit="cover"
+                  source={{ uri: profileImage }}
+                  style={styles.avatar}
+                />
+              ) : (
+                <View style={[styles.avatar, styles.placeholderAvatar]}>
+                  <Text style={styles.placeholderInitial}>
+                    {(fullName || user?.name || 'U').charAt(0).toUpperCase()}
+                  </Text>
+                </View>
+              )}
               <Pressable
                 accessibilityLabel="Change profile photo"
                 accessibilityRole="button"
@@ -87,8 +244,10 @@ export function ProfileScreen() {
                 <Icon color={colors.white} name={{ ios: 'pencil', android: 'edit', web: 'edit' }} size={16} />
               </Pressable>
             </View>
-            <Text style={styles.name}>{fullName}</Text>
-            <Text style={styles.subtitle}>{t('profileScreen.ehsSubtitle')}</Text>
+            <Text style={styles.name}>{fullName || 'User Profile'}</Text>
+            <Text style={styles.subtitle}>
+              {user?.designation || (user?.role === 'vendor' || user?.role === 'external' ? 'Vendor Member' : 'Compliance Officer')}
+            </Text>
           </View>
 
           <View style={styles.section}>
@@ -118,7 +277,9 @@ export function ProfileScreen() {
                 name={{ ios: 'checkmark.shield', android: 'shield_person', web: 'shield_person' }}
                 size={20}
               />
-              <Text style={styles.roleText}>{t('profileScreen.roleValue')}</Text>
+              <Text style={styles.roleText}>
+                {user?.designation || (user?.role === 'vendor' || user?.role === 'external' ? 'Vendor Member' : 'Compliance Officer')}
+              </Text>
             </View>
           </View>
 
@@ -209,6 +370,16 @@ const styles = StyleSheet.create({
     borderRadius: 48,
     height: 96,
     width: 96,
+  },
+  placeholderAvatar: {
+    alignItems: 'center',
+    backgroundColor: '#dbeafe',
+    justifyContent: 'center',
+  },
+  placeholderInitial: {
+    color: '#005cad',
+    fontSize: 34,
+    fontWeight: '700',
   },
   editBadge: {
     alignItems: 'center',

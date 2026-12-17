@@ -21,12 +21,16 @@
       "permissions": [
         "android.permission.CAMERA",
         "android.permission.ACCESS_COARSE_LOCATION",
-        "android.permission.ACCESS_FINE_LOCATION"
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        "android.permission.WAKE_LOCK",
+        "android.permission.POST_NOTIFICATIONS"
       ],
-      "package": "com.tanjim.abubokor.PPEye"
+      "package": "com.tanjim.abubokor.PPEye",
+      "googleServicesFile": "./google-services.json"
     },
     "web": {
-      "output": "static",
+      "output": "single",
       "favicon": "./assets/images/ppeye-logo.png"
     },
     "plugins": [
@@ -52,11 +56,30 @@
           "locationWhenInUsePermission": "Allow PPEye to access your location for site safety submissions."
         }
       ],
-      "expo-localization"
+      "expo-localization",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/ppeye-logo.png",
+          "color": "#208AEF"
+        }
+      ],
+      [
+        "@react-native-google-signin/google-signin",
+        {
+          "iosUrlScheme": "com.googleusercontent.apps.175589809991-9mv0c5pia4j5sbvt41bj0ttjci7s2hqi"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "42b497db-9bad-461e-bd3a-f15dc51994e0"
+      }
     }
   }
 }

@@ -1,9 +1,15 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Image } from 'expo-image';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
+  Animated,
+  BackHandler,
+  Dimensions,
   Modal,
+  PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,16 +17,22 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Icon } from '@/components/ui/Icon';
 import { assets } from '@/constants/assets';
-import { markWorkerSafe } from '@/features/submissions/services/workerChecks.service';
 import {
+  completeSubmissionReview,
+  formatReviewDateTime,
+  saveDraftSubmissionReview,
   markReviewReviewed,
   markReviewUnsafe,
   useReviews,
+  WorkerReviewVerdict,
 } from '@/features/reviews/services/reviews.service';
+import { supabase } from '@/services/supabase/client';
+import { getCachedImageUri, getImageUri } from '@/utils/image';
+import { preloadSubmissionSignedUrls } from '@/services/storage/supabase-storage.client';
 
 const colors = {
   background: '#f9f9ff',
@@ -28,7 +40,7 @@ const colors = {
   card: '#ffffff',
   errorRed: '#ba1a1a',
   outlineVariant: 'rgba(192, 199, 213, 0.4)',
-  primary: '#005cad',
+  primary: '#0082F0',
   progressBg: '#e0e2ec',
   successGreen: '#16A34A',
   text: '#181c22',
@@ -69,12 +81,26 @@ const unsafeReasons = [
   },
 ];
 
+const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
+
 export function ReviewDetailScreen() {
   const router = useRouter();
-  const { submissionId } = useLocalSearchParams<{ submissionId: string }>();
-  const { allReviews } = useReviews();
+  const insets = useSafeAreaInsets();
+  const params = useLocalSearchParams<{ id?: string; submissionId?: string }>();
+  const submissionId = params.id || params.submissionId;
+  const { allReviews, inProgressCount } = useReviews();
 
   const currentReview = allReviews.find((r) => r.id === submissionId);
+
+  useEffect(() => {
+    if (inProgressCount >= 3 && currentReview && !currentReview.isDraft) {
+      Alert.alert(
+        'In-Progress Limit Reached',
+        'Maximum 3 in-progress reviews allowed. Please complete your existing in-progress reviews before starting a new review.',
+        [{ text: 'Cancel', onPress: () => router.back() }]
+      );
+    }
+  }, [inProgressCount, currentReview, router]);
 
   // Dynamic context with requested defaults
   const vendorName = currentReview?.vendor || 'ABC Telecom';
@@ -82,17 +108,514 @@ export function ReviewDetailScreen() {
     ? currentReview.teamLead.split(' · ')[0]
     : 'Rahim Mia';
   const locationName = currentReview?.location || 'Gazipur-ER-102';
-  const timeName = currentReview?.timeDisplay
-    ? `Today, ${currentReview.timeDisplay}`
-    : 'Today, 10:42 AM';
+  const timeName = currentReview
+    ? formatReviewDateTime(currentReview)
+    : '10:42 AM';
 
-  const totalWorkers = currentReview?.workers || 4;
-  const [currentWorkerIndex, setCurrentWorkerIndex] = useState(2); // WORKER 2 OF 4
+  const [dbWorkerCount, setDbWorkerCount] = useState<number | null>(null);
+  const [isSubmittingReview, setIsSubmittingReview] = useState(false);
+  const totalWorkers = dbWorkerCount || currentReview?.workers || 1;
+  const [workerVerdicts, setWorkerVerdicts] = useState<Record<number, WorkerReviewVerdict>>(() => {
+    if (currentReview?.workerReviews && currentReview.workerReviews.length > 0) {
+      const map: Record<number, WorkerReviewVerdict> = {};
+      for (const v of currentReview.workerReviews) {
+        map[v.sequenceNo] = v;
+      }
+      return map;
+    }
+    return {};
+  });
+  const [currentWorkerIndex, setCurrentWorkerIndex] = useState(() => {
+    if (currentReview?.workerReviews && currentReview.workerReviews.length > 0) {
+      const reviewedSeqs = new Set(currentReview.workerReviews.map((w) => w.sequenceNo));
+      for (let i = 1; i <= (currentReview.workers || 1); i++) {
+        if (!reviewedSeqs.has(i)) return i;
+      }
+    }
+    return 1;
+  });
+  const verdictsRef = useRef<Record<number, WorkerReviewVerdict>>(workerVerdicts);
+  const isCompletedRef = useRef(false);
+  const [isExitConfirmVisible, setIsExitConfirmVisible] = useState(false);
+
+  useEffect(() => {
+    // When reviewer enters, immediately mark as in-progress draft
+    if (submissionId && (!currentReview || currentReview.status === 'waiting')) {
+      saveDraftSubmissionReview(submissionId, Object.values(verdictsRef.current));
+    }
+
+    return () => {
+      // If reviewer leaves screen without completing review, ensure it's saved as in-progress draft!
+      if (!isCompletedRef.current && submissionId) {
+        saveDraftSubmissionReview(submissionId, Object.values(verdictsRef.current));
+      }
+    };
+  }, [submissionId]);
+
+  useEffect(() => {
+    const onBackPress = () => {
+      handleRequestBack();
+      return true;
+    };
+    const sub = BackHandler.addEventListener('hardwareBackPress', onBackPress);
+    return () => sub.remove();
+  }, []);
 
   // Unsafe Bottom Sheet States
   const [isUnsafeModalVisible, setIsUnsafeModalVisible] = useState(false);
   const [selectedReasons, setSelectedReasons] = useState<string[]>([]);
   const [otherReasonText, setOtherReasonText] = useState('');
+
+  // Full-screen image zoom modal states & handlers
+  const [zoomModalVisible, setZoomModalVisible] = useState(false);
+  const [zoomedImage, setZoomedImage] = useState<{ source: any; title: string } | null>(null);
+  const [zoomScale, setZoomScale] = useState(1);
+
+  function openZoomModal(source: any, title: string) {
+    setZoomedImage({ source, title });
+    setZoomScale(1);
+    setZoomModalVisible(true);
+  }
+
+  function closeZoomModal() {
+    setZoomModalVisible(false);
+    setZoomedImage(null);
+    setZoomScale(1);
+  }
+
+  function handleZoomIn() {
+    setZoomScale((prev) => Math.min(Number((prev + 0.5).toFixed(1)), 4));
+  }
+
+  function handleZoomOut() {
+    setZoomScale((prev) => Math.max(Number((prev - 0.5).toFixed(1)), 1));
+  }
+
+  function handleResetZoom() {
+    setZoomScale(1);
+  }
+
+type AuthImageSource = {
+  uri: string;
+  headers?: Record<string, string>;
+};
+
+async function buildImageSourceCandidates(
+  fileIdOrUri?: string | null,
+  forceRefreshAuth?: boolean,
+  storageProvider?: string,
+): Promise<AuthImageSource[]> {
+  if (!fileIdOrUri || !fileIdOrUri.trim()) return [];
+  const clean = fileIdOrUri.trim();
+  if (
+    clean.startsWith('file://') ||
+    clean.startsWith('ph://') ||
+    clean.startsWith('content://')
+  ) {
+    return [{ uri: clean }];
+  }
+
+  const isSupabase =
+    storageProvider === 'SUPABASE' ||
+    clean.startsWith('submissions/') ||
+    clean.startsWith('users/') ||
+    (clean.includes('/') && !clean.startsWith('http://') && !clean.startsWith('https://'));
+
+  if (isSupabase) {
+    const list: AuthImageSource[] = [];
+
+    // 1. Check local disk cache first
+    const localCached = await getCachedImageUri(clean).catch(() => null);
+    if (localCached) {
+      list.push({ uri: localCached });
+    }
+
+    // 2. Primary authorized endpoint via Supabase Storage signed URL
+    try {
+      const { supabaseStorageService } = require('@/services/storage/supabase-storage.client');
+      const bucket = clean.startsWith('users/') ? 'avatars' : 'evidence';
+      const signedRes = await supabaseStorageService.createSignedUrl(bucket, clean, 86400);
+      const urlStr = typeof signedRes === 'string' ? signedRes : signedRes?.signedUrl;
+      if (urlStr && typeof urlStr === 'string' && urlStr.startsWith('http')) {
+        list.push({ uri: urlStr });
+      }
+    } catch (err) {
+      console.warn('[ReviewDetail] Failed to create Supabase signed URL for:', clean, err);
+    }
+
+    return list;
+  }
+
+  // Google Drive legacy photos are completely removed
+  if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    if (clean.includes('drive.google.com') || clean.includes('googleusercontent.com')) {
+      return [];
+    }
+    return [{ uri: clean }];
+  }
+
+  return [];
+}
+
+  // Private authorized image previews for FRONT and BACK
+  const [frontSource, setFrontSource] = useState<AuthImageSource | null>(null);
+  const [backSource, setBackSource] = useState<AuthImageSource | null>(null);
+  const frontUri = frontSource?.uri || null;
+  const backUri = backSource?.uri || null;
+  const [isLoadingImages, setIsLoadingImages] = useState(false);
+  const [isFrontLoading, setIsFrontLoading] = useState(false);
+  const [isBackLoading, setIsBackLoading] = useState(false);
+  const [frontLoadError, setFrontLoadError] = useState(false);
+  const [backLoadError, setBackLoadError] = useState(false);
+  const [hasFrontRecord, setHasFrontRecord] = useState(true);
+  const [hasBackRecord, setHasBackRecord] = useState(true);
+
+  const frontCandidatesRef = useRef<AuthImageSource[]>([]);
+  const frontCandidateIndexRef = useRef<number>(0);
+  const backCandidatesRef = useRef<AuthImageSource[]>([]);
+  const backCandidateIndexRef = useRef<number>(0);
+  const frontDriveIdRef = useRef<string | null>(null);
+  const backDriveIdRef = useRef<string | null>(null);
+
+  type WorkerCachedData = {
+    frontSource: AuthImageSource | null;
+    backSource: AuthImageSource | null;
+    frontCandidates: AuthImageSource[];
+    backCandidates: AuthImageSource[];
+    frontDriveId: string | null;
+    backDriveId: string | null;
+    hasFrontRecord: boolean;
+    hasBackRecord: boolean;
+  };
+
+  const workerCacheRef = useRef<Record<number, WorkerCachedData>>({});
+  const allWorkerInstancesRef = useRef<any[]>([]);
+
+  const handleFrontImageError = async () => {
+    const candidates = frontCandidatesRef.current;
+    const nextIdx = frontCandidateIndexRef.current + 1;
+    if (nextIdx < candidates.length) {
+      console.log(`[ReviewDetail] Front photo fallback: trying candidate ${nextIdx + 1}/${candidates.length}`);
+      frontCandidateIndexRef.current = nextIdx;
+      setFrontSource(candidates[nextIdx]);
+      setIsFrontLoading(true);
+    } else {
+      console.warn('[ReviewDetail] All front image candidate URLs failed to load');
+      setIsFrontLoading(false);
+      setFrontLoadError(true);
+    }
+  };
+
+  const handleBackImageError = async () => {
+    const candidates = backCandidatesRef.current;
+    const nextIdx = backCandidateIndexRef.current + 1;
+    if (nextIdx < candidates.length) {
+      console.log(`[ReviewDetail] Back photo fallback: trying candidate ${nextIdx + 1}/${candidates.length}`);
+      backCandidateIndexRef.current = nextIdx;
+      setBackSource(candidates[nextIdx]);
+      setIsBackLoading(true);
+    } else {
+      console.warn('[ReviewDetail] All back image candidate URLs failed to load');
+      setIsBackLoading(false);
+      setBackLoadError(true);
+    }
+  };
+
+  const retryFrontImage = async () => {
+    setFrontLoadError(false);
+    setIsFrontLoading(true);
+    const driveId = frontDriveIdRef.current;
+    if (driveId) {
+      try {
+        const local = await getImageUri(driveId, { forceRefresh: true });
+        if (local) {
+          setFrontSource({ uri: local });
+          setIsFrontLoading(false);
+          return;
+        }
+      } catch (err) {
+        console.warn('[ReviewDetail] retryFrontImage getImageUri error:', err);
+      }
+    }
+    const candidates = await buildImageSourceCandidates(driveId, true);
+    frontCandidatesRef.current = candidates;
+    frontCandidateIndexRef.current = 0;
+    if (candidates.length > 0) {
+      setFrontSource(candidates[0]);
+    } else {
+      setIsFrontLoading(false);
+      setFrontLoadError(true);
+    }
+  };
+
+  const retryBackImage = async () => {
+    setBackLoadError(false);
+    setIsBackLoading(true);
+    const driveId = backDriveIdRef.current;
+    if (driveId) {
+      try {
+        const local = await getImageUri(driveId, { forceRefresh: true });
+        if (local) {
+          setBackSource({ uri: local });
+          setIsBackLoading(false);
+          return;
+        }
+      } catch (err) {
+        console.warn('[ReviewDetail] retryBackImage getImageUri error:', err);
+      }
+    }
+    const candidates = await buildImageSourceCandidates(driveId, true);
+    backCandidatesRef.current = candidates;
+    backCandidateIndexRef.current = 0;
+    if (candidates.length > 0) {
+      setBackSource(candidates[0]);
+    } else {
+      setIsBackLoading(false);
+      setBackLoadError(true);
+    }
+  };
+
+  // 1. Fetch ALL worker instances and pre-cache their inspection photos in parallel
+  useEffect(() => {
+    let isCancelled = false;
+    const parsedSubId = Number(submissionId);
+    if (!parsedSubId || isNaN(parsedSubId)) {
+      setIsLoadingImages(false);
+      setIsFrontLoading(false);
+      setIsBackLoading(false);
+      return;
+    }
+
+    workerCacheRef.current = {};
+    setIsLoadingImages(true);
+
+    async function loadAndPrecacheAllWorkers() {
+      try {
+        // Preload and reuse 1-day signed URLs for all images of this submission
+        preloadSubmissionSignedUrls(parsedSubId).catch(() => {});
+
+        const { data: instances, error: instError } = await supabase
+          .from('ppe_worker_instances')
+          .select(`
+            id,
+            sequence_no,
+            ppe_images (
+              id,
+              side,
+              file_id,
+              files (
+                id,
+                file_name,
+                provider_file_id,
+                storage_provider
+              )
+            )
+          `)
+          .eq('submission_id', parsedSubId);
+
+        const instList: any[] = ((instances as any[]) || []).sort(
+          (a, b) => (Number(a.sequence_no) || 0) - (Number(b.sequence_no) || 0)
+        );
+        if (instError || instList.length === 0) {
+          console.warn('[ReviewDetailScreen] No worker instances found for sub:', parsedSubId, instError);
+          if (!isCancelled) {
+            setIsLoadingImages(false);
+            setIsFrontLoading(false);
+            setIsBackLoading(false);
+            setHasFrontRecord(false);
+            setHasBackRecord(false);
+          }
+          return;
+        }
+
+        if (!isCancelled) {
+          setDbWorkerCount(instList.length);
+          allWorkerInstancesRef.current = instList;
+        }
+
+        // Process all workers in parallel
+        await Promise.all(
+          instList.map(async (worker, idx) => {
+            const displayIndex = idx + 1;
+            const dbSeqNo = Number(worker.sequence_no) || displayIndex;
+            const images = (worker.ppe_images as any[]) || [];
+            const frontImages = images
+              .filter((img) => img.side === 'FRONT')
+              .sort((a, b) => (b.id || 0) - (a.id || 0));
+            const frontImg = frontImages[0];
+
+            const backImages = images
+              .filter((img) => img.side === 'BACK')
+              .sort((a, b) => (b.id || 0) - (a.id || 0));
+            const backImg = backImages[0];
+
+            const frontRawFile = Array.isArray(frontImg?.files) ? frontImg.files[0] : frontImg?.files;
+            let frontProvider = frontRawFile?.storage_provider || (frontRawFile?.provider_file_id?.includes('/') ? 'SUPABASE' : 'GOOGLE_DRIVE');
+            let frontDriveId = frontRawFile?.provider_file_id;
+            if (!frontDriveId && frontImg?.file_id) {
+              const { data: fRow } = await supabase
+                .from('files')
+                .select('provider_file_id, storage_provider')
+                .eq('id', frontImg.file_id)
+                .maybeSingle();
+              frontDriveId = (fRow as any)?.provider_file_id;
+              if ((fRow as any)?.storage_provider) {
+                frontProvider = (fRow as any).storage_provider;
+              }
+            }
+
+            const backRawFile = Array.isArray(backImg?.files) ? backImg.files[0] : backImg?.files;
+            let backProvider = backRawFile?.storage_provider || (backRawFile as any)?.provider_file_id?.includes('/') ? 'SUPABASE' : 'GOOGLE_DRIVE';
+            let backDriveId = backRawFile?.provider_file_id;
+            if (!backDriveId && backImg?.file_id) {
+              const { data: bRow } = await supabase
+                .from('files')
+                .select('provider_file_id, storage_provider')
+                .eq('id', backImg.file_id)
+                .maybeSingle();
+              backDriveId = (bRow as any)?.provider_file_id;
+              if ((bRow as any)?.storage_provider) {
+                backProvider = (bRow as any).storage_provider;
+              }
+            }
+
+            const [frontCandidates, backCandidates] = await Promise.all([
+              frontDriveId ? buildImageSourceCandidates(frontDriveId, false, frontProvider) : Promise.resolve([]),
+              backDriveId ? buildImageSourceCandidates(backDriveId, false, backProvider) : Promise.resolve([]),
+            ]);
+
+            const frontSrc = frontCandidates.length > 0 ? frontCandidates[0] : null;
+            const backSrc = backCandidates.length > 0 ? backCandidates[0] : null;
+
+            // Eagerly prefetch into memory and disk cache with expo-image
+            if (frontSrc?.uri && frontSrc.uri.startsWith('http')) {
+              Image.prefetch(frontSrc.uri, 'memory-disk').catch(() => {});
+            }
+            if (backSrc?.uri && backSrc.uri.startsWith('http')) {
+              Image.prefetch(backSrc.uri, 'memory-disk').catch(() => {});
+            }
+
+            // Also kick off background download into local filesystem disk cache
+            if (frontDriveId) {
+              getImageUri(frontDriveId, { storageProvider: frontProvider as any }).catch(() => {});
+            }
+            if (backDriveId) {
+              getImageUri(backDriveId, { storageProvider: backProvider as any }).catch(() => {});
+            }
+
+            const isFrontSupabase = frontProvider === 'SUPABASE' || frontDriveId?.includes('/');
+            const isBackSupabase = backProvider === 'SUPABASE' || backDriveId?.includes('/');
+
+            const entry: WorkerCachedData = {
+              frontSource: frontSrc,
+              backSource: backSrc,
+              frontCandidates,
+              backCandidates,
+              frontDriveId: isFrontSupabase ? (frontDriveId || null) : null,
+              backDriveId: isBackSupabase ? (backDriveId || null) : null,
+              hasFrontRecord: Boolean(isFrontSupabase && frontDriveId),
+              hasBackRecord: Boolean(isBackSupabase && backDriveId),
+            };
+
+            workerCacheRef.current[displayIndex] = entry;
+            workerCacheRef.current[dbSeqNo] = entry;
+
+            // If this worker is the currently active worker, apply immediately
+            if (!isCancelled && (displayIndex === currentWorkerIndex || dbSeqNo === currentWorkerIndex)) {
+              frontDriveIdRef.current = entry.frontDriveId;
+              backDriveIdRef.current = entry.backDriveId;
+              frontCandidatesRef.current = entry.frontCandidates;
+              backCandidatesRef.current = entry.backCandidates;
+              frontCandidateIndexRef.current = 0;
+              backCandidateIndexRef.current = 0;
+              setFrontSource(entry.frontSource);
+              setBackSource(entry.backSource);
+              setHasFrontRecord(entry.hasFrontRecord);
+              setHasBackRecord(entry.hasBackRecord);
+              setFrontLoadError(!entry.frontSource && entry.hasFrontRecord);
+              setBackLoadError(!entry.backSource && entry.hasBackRecord);
+              setIsFrontLoading(false);
+              setIsBackLoading(false);
+              setIsLoadingImages(false);
+            }
+          })
+        );
+
+        if (!isCancelled) {
+          const currentInst = instList[currentWorkerIndex - 1] || instList[0];
+          const activeEntry =
+            workerCacheRef.current[currentWorkerIndex] ||
+            (currentInst ? workerCacheRef.current[currentInst.sequence_no] : null);
+
+          if (activeEntry) {
+            frontDriveIdRef.current = activeEntry.frontDriveId;
+            backDriveIdRef.current = activeEntry.backDriveId;
+            frontCandidatesRef.current = activeEntry.frontCandidates;
+            backCandidatesRef.current = activeEntry.backCandidates;
+            frontCandidateIndexRef.current = 0;
+            backCandidateIndexRef.current = 0;
+            setFrontSource(activeEntry.frontSource);
+            setBackSource(activeEntry.backSource);
+            setHasFrontRecord(activeEntry.hasFrontRecord);
+            setHasBackRecord(activeEntry.hasBackRecord);
+            setFrontLoadError(!activeEntry.frontSource && activeEntry.hasFrontRecord);
+            setBackLoadError(!activeEntry.backSource && activeEntry.hasBackRecord);
+            setIsFrontLoading(false);
+            setIsBackLoading(false);
+          }
+          setIsLoadingImages(false);
+        }
+      } catch (err) {
+        console.warn('[ReviewDetailScreen] Error preloading all worker images:', err);
+      } finally {
+        if (!isCancelled) {
+          setIsLoadingImages(false);
+        }
+      }
+    }
+
+    loadAndPrecacheAllWorkers();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [submissionId]);
+
+  // 2. When reviewer switches between workers, instantaneously pull from in-memory cache
+  useEffect(() => {
+    const matchedInst = allWorkerInstancesRef.current[currentWorkerIndex - 1];
+    const cached =
+      workerCacheRef.current[currentWorkerIndex] ||
+      (matchedInst ? workerCacheRef.current[matchedInst.sequence_no] : null);
+
+    if (cached) {
+      frontDriveIdRef.current = cached.frontDriveId;
+      backDriveIdRef.current = cached.backDriveId;
+      frontCandidatesRef.current = cached.frontCandidates;
+      backCandidatesRef.current = cached.backCandidates;
+      frontCandidateIndexRef.current = 0;
+      backCandidateIndexRef.current = 0;
+      setFrontSource(cached.frontSource);
+      setBackSource(cached.backSource);
+      setHasFrontRecord(cached.hasFrontRecord);
+      setHasBackRecord(cached.hasBackRecord);
+      setFrontLoadError(false);
+      setBackLoadError(false);
+      setIsFrontLoading(false);
+      setIsBackLoading(false);
+      setIsLoadingImages(false);
+    } else {
+      setFrontSource(null);
+      setBackSource(null);
+      setFrontLoadError(false);
+      setBackLoadError(false);
+      setHasFrontRecord(true);
+      setHasBackRecord(true);
+      setIsFrontLoading(true);
+      setIsBackLoading(true);
+      setIsLoadingImages(true);
+    }
+  }, [currentWorkerIndex]);
 
   const progressPercent = Math.min(
     100,
@@ -115,60 +638,196 @@ export function ReviewDetailScreen() {
   const isConfirmActive = hasRegularSelected || isOtherValid;
 
   function handleSafe() {
-    markWorkerSafe(submissionId || 'w131');
-    markReviewReviewed(submissionId || 'rev-01');
+    const matchedInst = allWorkerInstancesRef.current[currentWorkerIndex - 1];
+    const realSeqNo = matchedInst?.sequence_no || currentWorkerIndex;
+    const workerName = matchedInst?.worker_name || `Worker ${currentWorkerIndex}`;
 
-    Alert.alert('Worker Approved', `Worker ${currentWorkerIndex} marked as SAFE!`, [
-      {
-        text: 'OK',
-        onPress: () => {
-          if (currentWorkerIndex < totalWorkers) {
-            setCurrentWorkerIndex((prev) => prev + 1);
-          } else {
-            router.back();
-          }
-        },
+    const updatedVerdicts = {
+      ...workerVerdicts,
+      [currentWorkerIndex]: {
+        sequenceNo: realSeqNo,
+        workerName,
+        status: 'safe' as const,
+        frontUri,
+        backUri,
+        frontDriveId: frontDriveIdRef.current,
+        backDriveId: backDriveIdRef.current,
+        reviewedAt: Date.now(),
       },
-    ]);
+    };
+    setWorkerVerdicts(updatedVerdicts);
+    verdictsRef.current = updatedVerdicts;
+
+    // Immediately save draft in memory so pending/recent reflects this worker review instantaneously!
+    if (submissionId) {
+      saveDraftSubmissionReview(submissionId, Object.values(updatedVerdicts));
+    }
+    // Reviewer stays on the current worker until they tap 'Next Worker' or 'Confirm Review'
   }
 
+  const translateY = useRef(new Animated.Value(0)).current;
+
+  function closeModal() {
+    Animated.timing(translateY, {
+      toValue: 600,
+      duration: 180,
+      useNativeDriver: true,
+    }).start(() => {
+      setIsUnsafeModalVisible(false);
+    });
+  }
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onStartShouldSetPanResponderCapture: () => false,
+      onMoveShouldSetPanResponder: (_, gestureState) => gestureState.dy > 1,
+      onMoveShouldSetPanResponderCapture: (_, gestureState) => gestureState.dy > 1,
+      onPanResponderMove: (_, gestureState) => {
+        if (gestureState.dy > 0) {
+          translateY.setValue(gestureState.dy);
+        }
+      },
+      onPanResponderRelease: (_, gestureState) => {
+        // Any downward drag or tap immediately slides down and closes. NEVER bounce back!
+        if (gestureState.dy >= 0 || gestureState.vy >= 0) {
+          closeModal();
+        } else {
+          Animated.timing(translateY, {
+            toValue: 0,
+            duration: 80,
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        closeModal();
+      },
+    })
+  ).current;
+
   function handleUnsafeClick() {
-    // Open the bottom sheet modal
+    const existing = workerVerdicts[currentWorkerIndex];
+    if (existing && existing.status === 'unsafe') {
+      setSelectedReasons(existing.unsafeReasons || []);
+      setOtherReasonText(existing.otherReasonText || '');
+    } else {
+      setSelectedReasons([]);
+      setOtherReasonText('');
+    }
+    translateY.setValue(0);
     setIsUnsafeModalVisible(true);
   }
 
   function handleConfirmUnsafe() {
     if (!isConfirmActive) return;
 
-    markReviewUnsafe(submissionId || 'rev-01', selectedReasons, otherReasonText);
+    const matchedInst = allWorkerInstancesRef.current[currentWorkerIndex - 1];
+    const realSeqNo = matchedInst?.sequence_no || currentWorkerIndex;
+    const workerName = matchedInst?.worker_name || `Worker ${currentWorkerIndex}`;
+
+    const updatedVerdicts = {
+      ...workerVerdicts,
+      [currentWorkerIndex]: {
+        sequenceNo: realSeqNo,
+        workerName,
+        status: 'unsafe' as const,
+        unsafeReasons: [...selectedReasons],
+        otherReasonText: otherReasonText.trim() || undefined,
+        frontUri,
+        backUri,
+        frontDriveId: frontDriveIdRef.current,
+        backDriveId: backDriveIdRef.current,
+        reviewedAt: Date.now(),
+      },
+    };
+    setWorkerVerdicts(updatedVerdicts);
+    verdictsRef.current = updatedVerdicts;
+
+    // Immediately save draft in memory so pending/recent reflects this worker review instantaneously!
+    if (submissionId) {
+      saveDraftSubmissionReview(submissionId, Object.values(updatedVerdicts));
+    }
 
     setIsUnsafeModalVisible(false);
     setSelectedReasons([]);
     setOtherReasonText('');
+    // Reviewer stays on the current worker until they tap 'Next Worker' or 'Confirm Review'
+  }
 
-    Alert.alert(
-      'Worker Marked Unsafe',
-      `Worker ${currentWorkerIndex} marked as UNSAFE. Vendor has been notified for PPE violation.`,
-      [
-        {
-          text: 'OK',
-          onPress: () => {
-            if (currentWorkerIndex < totalWorkers) {
-              setCurrentWorkerIndex((prev) => prev + 1);
-            } else {
-              router.back();
-            }
-          },
-        },
-      ]
+  async function handleFinalConfirmReview(customVerdictsMap?: Record<number, WorkerReviewVerdict>) {
+    if (isSubmittingReview) return;
+    const targetMap = { ...(customVerdictsMap || verdictsRef.current) };
+    if (!targetMap[currentWorkerIndex] && workerVerdicts[currentWorkerIndex]) {
+      targetMap[currentWorkerIndex] = workerVerdicts[currentWorkerIndex];
+    }
+
+    // Verify all workers from 1 to totalWorkers have been decided
+    for (let i = 1; i <= totalWorkers; i++) {
+      if (!targetMap[i]) {
+        Alert.alert(
+          'Decision Required',
+          `Please select SAFE or UNSAFE for Worker ${i} before confirming the review.`
+        );
+        setCurrentWorkerIndex(i);
+        return;
+      }
+    }
+
+    setIsSubmittingReview(true);
+    isCompletedRef.current = true;
+    const verdicts = Object.values(targetMap);
+    try {
+      const res = await completeSubmissionReview(
+        submissionId || '',
+        verdicts
+      );
+      if (!res.success && Number.isFinite(Number(submissionId))) {
+        Alert.alert('Review Submission Error', res.error || 'Failed to submit review.');
+        isCompletedRef.current = false;
+        setIsSubmittingReview(false);
+        return;
+      }
+    } catch (err: any) {
+      if (Number.isFinite(Number(submissionId))) {
+        Alert.alert('Review Submission Error', err?.message || 'Failed to submit review.');
+        isCompletedRef.current = false;
+        setIsSubmittingReview(false);
+        return;
+      }
+    }
+    setIsSubmittingReview(false);
+    // Navigate directly back to Pending Reviews queue as requested
+    try {
+      router.replace('/(internal)/reviews' as any);
+    } catch {
+      try {
+        router.replace('/reviews' as any);
+      } catch {
+        router.back();
+      }
+    }
+  }
+
+  function handleRequestBack() {
+    setIsExitConfirmVisible(true);
+  }
+
+  function handleConfirmLeave() {
+    setIsExitConfirmVisible(false);
+    const verdicts = Object.values(verdictsRef.current);
+    saveDraftSubmissionReview(
+      submissionId || '',
+      verdicts
     );
+    router.back();
   }
 
   function handlePrevious() {
     if (currentWorkerIndex > 1) {
       setCurrentWorkerIndex((prev) => prev - 1);
     } else {
-      router.back();
+      handleRequestBack();
     }
   }
 
@@ -176,9 +835,14 @@ export function ReviewDetailScreen() {
     if (currentWorkerIndex < totalWorkers) {
       setCurrentWorkerIndex((prev) => prev + 1);
     } else {
-      Alert.alert('Inspection Complete', 'All workers for this submission have been reviewed.', [
-        { text: 'Finish', onPress: () => router.back() },
-      ]);
+      if (workerVerdicts[currentWorkerIndex]) {
+        handleFinalConfirmReview();
+      } else {
+        Alert.alert(
+          'Decision Required',
+          'Please select SAFE or UNSAFE before confirming the review.'
+        );
+      }
     }
   }
 
@@ -190,7 +854,7 @@ export function ReviewDetailScreen() {
           <Pressable
             accessibilityLabel="Go back"
             accessibilityRole="button"
-            onPress={() => router.back()}
+            onPress={handleRequestBack}
             style={({ pressed }) => [styles.backButton, pressed && styles.pressedOpacity]}>
             <Icon
               color={colors.primary}
@@ -240,11 +904,95 @@ export function ReviewDetailScreen() {
               <View style={styles.badgeContainer}>
                 <Text style={styles.badgeText}>FRONT</Text>
               </View>
-              <Image
-                contentFit="cover"
-                source={assets.fieldSafeCheck}
-                style={styles.imagePhoto}
-              />
+
+              {frontLoadError ? (
+                <View style={styles.errorPhotoContainer}>
+                  <Icon
+                    color={colors.errorRed}
+                    name={{ ios: 'exclamationmark.circle', android: 'error_outline', web: 'error_outline' }}
+                    size={28}
+                  />
+                  <Text style={styles.errorPhotoTitle}>Failed to load</Text>
+                  <Text style={styles.errorPhotoSubtitle}>Network or rate limit</Text>
+                  <Pressable
+                    accessibilityLabel="Retry loading front photo"
+                    accessibilityRole="button"
+                    onPress={retryFrontImage}
+                    style={styles.retryButton}>
+                    <Icon
+                      color="#ffffff"
+                      name={{ ios: 'arrow.clockwise', android: 'refresh', web: 'refresh' }}
+                      size={13}
+                      weight="bold"
+                    />
+                    <Text style={styles.retryButtonText}>Tap to Retry</Text>
+                  </Pressable>
+                </View>
+              ) : !hasFrontRecord && !isNaN(Number(submissionId)) ? (
+                <View style={styles.noPhotoContainer}>
+                  <Icon
+                    color={colors.textMuted}
+                    name={{ ios: 'camera.badge.ellipsis', android: 'no_photography', web: 'no_photography' }}
+                    size={28}
+                  />
+                  <Text style={styles.noPhotoTitle}>No Front View</Text>
+                  <Text style={styles.noPhotoSubtitle}>Worker submitted without front photo</Text>
+                </View>
+              ) : frontSource ? (
+                <>
+                  <Image
+                    cachePolicy="memory-disk"
+                    contentFit="cover"
+                    onError={handleFrontImageError}
+                    onLoadEnd={() => setIsFrontLoading(false)}
+                    onLoadStart={() => setIsFrontLoading(true)}
+                    source={frontSource}
+                    style={styles.imagePhoto}
+                  />
+                  {isFrontLoading && (
+                    <View style={styles.loadingPhotoOverlay}>
+                      <ActivityIndicator color={colors.primary} size="large" />
+                    </View>
+                  )}
+                </>
+              ) : (isLoadingImages || isFrontLoading) ? (
+                <View style={styles.loadingPhotoContainer}>
+                  <ActivityIndicator color={colors.primary} size="large" />
+                </View>
+              ) : (
+                <View style={styles.noPhotoContainer}>
+                  <Icon
+                    color={colors.textMuted}
+                    name={{ ios: 'camera.badge.ellipsis', android: 'no_photography', web: 'no_photography' }}
+                    size={28}
+                  />
+                  <Text style={styles.noPhotoTitle}>No Front View</Text>
+                  <Text style={styles.noPhotoSubtitle}>Worker submitted without front photo</Text>
+                </View>
+              )}
+
+              {/* Zoom Button on bottom right (only when image is valid) */}
+              {Boolean(frontSource && !frontLoadError) && (
+                <Pressable
+                  accessibilityLabel="Zoom Front Image"
+                  accessibilityRole="button"
+                  onPress={() => {
+                    if (frontSource) {
+                      openZoomModal(frontSource, `Worker ${currentWorkerIndex} • FRONT VIEW`);
+                    }
+                  }}
+                  style={({ pressed }) => [
+                    styles.zoomButton,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Icon
+                    color="#ffffff"
+                    name={{ ios: 'arrow.up.left.and.arrow.down.right', android: 'zoom_in', web: 'zoom_in' }}
+                    size={16}
+                    weight="bold"
+                  />
+                </Pressable>
+              )}
             </View>
 
             {/* BACK Image Card */}
@@ -252,16 +1000,139 @@ export function ReviewDetailScreen() {
               <View style={styles.badgeContainer}>
                 <Text style={styles.badgeText}>BACK</Text>
               </View>
-              <Image
-                contentFit="cover"
-                source={assets.captureRecentPhoto}
-                style={styles.imagePhoto}
-              />
+
+              {backLoadError ? (
+                <View style={styles.errorPhotoContainer}>
+                  <Icon
+                    color={colors.errorRed}
+                    name={{ ios: 'exclamationmark.circle', android: 'error_outline', web: 'error_outline' }}
+                    size={28}
+                  />
+                  <Text style={styles.errorPhotoTitle}>Failed to load</Text>
+                  <Text style={styles.errorPhotoSubtitle}>Network or rate limit</Text>
+                  <Pressable
+                    accessibilityLabel="Retry loading back photo"
+                    accessibilityRole="button"
+                    onPress={retryBackImage}
+                    style={styles.retryButton}>
+                    <Icon
+                      color="#ffffff"
+                      name={{ ios: 'arrow.clockwise', android: 'refresh', web: 'refresh' }}
+                      size={13}
+                      weight="bold"
+                    />
+                    <Text style={styles.retryButtonText}>Tap to Retry</Text>
+                  </Pressable>
+                </View>
+              ) : !hasBackRecord && !isNaN(Number(submissionId)) ? (
+                <View style={styles.noPhotoContainer}>
+                  <Icon
+                    color={colors.textMuted}
+                    name={{ ios: 'camera.badge.ellipsis', android: 'no_photography', web: 'no_photography' }}
+                    size={28}
+                  />
+                  <Text style={styles.noPhotoTitle}>No Back View</Text>
+                  <Text style={styles.noPhotoSubtitle}>Worker submitted without back photo</Text>
+                </View>
+              ) : backSource ? (
+                <>
+                  <Image
+                    cachePolicy="memory-disk"
+                    contentFit="cover"
+                    onError={handleBackImageError}
+                    onLoadEnd={() => setIsBackLoading(false)}
+                    onLoadStart={() => setIsBackLoading(true)}
+                    source={backSource}
+                    style={styles.imagePhoto}
+                  />
+                  {isBackLoading && (
+                    <View style={styles.loadingPhotoOverlay}>
+                      <ActivityIndicator color={colors.primary} size="large" />
+                    </View>
+                  )}
+                </>
+              ) : (isLoadingImages || isBackLoading) ? (
+                <View style={styles.loadingPhotoContainer}>
+                  <ActivityIndicator color={colors.primary} size="large" />
+                </View>
+              ) : (
+                <View style={styles.noPhotoContainer}>
+                  <Icon
+                    color={colors.textMuted}
+                    name={{ ios: 'camera.badge.ellipsis', android: 'no_photography', web: 'no_photography' }}
+                    size={28}
+                  />
+                  <Text style={styles.noPhotoTitle}>No Back View</Text>
+                  <Text style={styles.noPhotoSubtitle}>Worker submitted without back photo</Text>
+                </View>
+              )}
+
+              {/* Zoom Button on bottom right (only when image is valid) */}
+              {Boolean(backSource && !backLoadError) && (
+                <Pressable
+                  accessibilityLabel="Zoom Back Image"
+                  accessibilityRole="button"
+                  onPress={() => {
+                    if (backSource) {
+                      openZoomModal(backSource, `Worker ${currentWorkerIndex} • BACK VIEW`);
+                    }
+                  }}
+                  style={({ pressed }) => [
+                    styles.zoomButton,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Icon
+                    color="#ffffff"
+                    name={{ ios: 'arrow.up.left.and.arrow.down.right', android: 'zoom_in', web: 'zoom_in' }}
+                    size={16}
+                    weight="bold"
+                  />
+                </Pressable>
+              )}
             </View>
           </View>
 
           {/* 5. Action Section */}
           <View style={styles.actionSection}>
+            {/* Current Worker Verdict Banner (if previously reviewed and navigated back) */}
+            {workerVerdicts[currentWorkerIndex] && (
+              <View
+                style={[
+                  styles.currentVerdictBanner,
+                  workerVerdicts[currentWorkerIndex]?.status === 'safe'
+                    ? styles.currentVerdictSafe
+                    : styles.currentVerdictUnsafe,
+                ]}>
+                <Icon
+                  color={
+                    workerVerdicts[currentWorkerIndex]?.status === 'safe'
+                      ? colors.successGreen
+                      : colors.errorRed
+                  }
+                  name={
+                    workerVerdicts[currentWorkerIndex]?.status === 'safe'
+                      ? { ios: 'checkmark.circle.fill', android: 'check_circle', web: 'check_circle' }
+                      : { ios: 'xmark.circle.fill', android: 'cancel', web: 'cancel' }
+                  }
+                  size={15}
+                />
+                <Text
+                  style={[
+                    styles.currentVerdictText,
+                    {
+                      color:
+                        workerVerdicts[currentWorkerIndex]?.status === 'safe'
+                          ? colors.successGreen
+                          : colors.errorRed,
+                    },
+                  ]}>
+                  {workerVerdicts[currentWorkerIndex]?.status === 'safe'
+                    ? 'Current decision: SAFE'
+                    : 'Current decision: UNSAFE'}
+                </Text>
+              </View>
+            )}
+
             <Text style={styles.actionQuestion}>Is this worker PPE safe?</Text>
             <View style={styles.actionButtonsRow}>
               {/* UNSAFE Button */}
@@ -270,15 +1141,32 @@ export function ReviewDetailScreen() {
                 onPress={handleUnsafeClick}
                 style={({ pressed }) => [
                   styles.unsafeButton,
+                  workerVerdicts[currentWorkerIndex]?.status === 'unsafe'
+                    ? styles.unsafeButtonActive
+                    : styles.unsafeButtonInactive,
                   pressed && styles.buttonPressed,
                 ]}>
                 <Icon
-                  color={colors.white}
+                  color={
+                    workerVerdicts[currentWorkerIndex]?.status === 'unsafe'
+                      ? colors.white
+                      : colors.errorRed
+                  }
                   name={{ ios: 'xmark', android: 'close', web: 'close' }}
                   size={20}
                   weight="bold"
                 />
-                <Text style={styles.actionButtonText}>UNSAFE</Text>
+                <Text
+                  style={[
+                    styles.actionButtonText,
+                    workerVerdicts[currentWorkerIndex]?.status === 'unsafe'
+                      ? styles.actionButtonTextActive
+                      : styles.unsafeTextInactive,
+                  ]}>
+                  {workerVerdicts[currentWorkerIndex]?.status === 'unsafe'
+                    ? 'UNSAFE ✓'
+                    : 'UNSAFE'}
+                </Text>
               </Pressable>
 
               {/* SAFE Button */}
@@ -287,76 +1175,130 @@ export function ReviewDetailScreen() {
                 onPress={handleSafe}
                 style={({ pressed }) => [
                   styles.safeButton,
+                  workerVerdicts[currentWorkerIndex]?.status === 'safe'
+                    ? styles.safeButtonActive
+                    : styles.safeButtonInactive,
                   pressed && styles.buttonPressed,
                 ]}>
                 <Icon
-                  color={colors.white}
+                  color={
+                    workerVerdicts[currentWorkerIndex]?.status === 'safe'
+                      ? colors.white
+                      : colors.successGreen
+                  }
                   name={{ ios: 'checkmark', android: 'check', web: 'check' }}
                   size={20}
                   weight="bold"
                 />
-                <Text style={styles.actionButtonText}>SAFE</Text>
+                <Text
+                  style={[
+                    styles.actionButtonText,
+                    workerVerdicts[currentWorkerIndex]?.status === 'safe'
+                      ? styles.actionButtonTextActive
+                      : styles.safeTextInactive,
+                  ]}>
+                  {workerVerdicts[currentWorkerIndex]?.status === 'safe' ? 'SAFE ✓' : 'SAFE'}
+                </Text>
               </Pressable>
             </View>
           </View>
         </ScrollView>
 
-        {/* 6. Footer Navigation: Previous and Next Worker */}
-        <View style={styles.footerNav}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={handlePrevious}
-            style={({ pressed }) => [styles.navButton, pressed && styles.pressedOpacity]}>
-            <Icon
-              color={colors.primary}
-              name={{ ios: 'chevron.left', android: 'chevron_left', web: 'chevron_left' }}
-              size={18}
-            />
-            <Text style={styles.navButtonText}>Previous</Text>
-          </Pressable>
+        {/* 6. Footer Navigation: Previous, Next Worker, or Confirm Review */}
+        <View
+          style={[
+            styles.footerNav,
+            {
+              paddingBottom: Math.max(insets.bottom, 12),
+              height: 56 + Math.max(insets.bottom, 12),
+              justifyContent: totalWorkers > 1 ? 'space-between' : 'flex-end',
+            },
+          ]}>
+          {totalWorkers > 1 ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={handlePrevious}
+              style={({ pressed }) => [styles.navButton, pressed && styles.pressedOpacity]}>
+              <Icon
+                color={colors.primary}
+                name={{ ios: 'chevron.left', android: 'chevron_left', web: 'chevron_left' }}
+                size={18}
+              />
+              <Text style={styles.navButtonText}>Previous</Text>
+            </Pressable>
+          ) : (
+            <View />
+          )}
 
           <Pressable
             accessibilityRole="button"
+            disabled={!workerVerdicts[currentWorkerIndex] || isSubmittingReview}
             onPress={handleNext}
-            style={({ pressed }) => [styles.navButton, pressed && styles.pressedOpacity]}>
-            <Text style={[styles.navButtonText, styles.navButtonNextText]}>Next Worker</Text>
-            <Icon
-              color={colors.primary}
-              name={{ ios: 'chevron.right', android: 'chevron_right', web: 'chevron_right' }}
-              size={18}
-            />
+            style={({ pressed }) => [
+              styles.navButton,
+              currentWorkerIndex === totalWorkers ? styles.navButtonComplete : styles.navButtonNext,
+              (!workerVerdicts[currentWorkerIndex] || isSubmittingReview) && styles.navButtonDisabled,
+              pressed && styles.pressedOpacity,
+            ]}>
+            {isSubmittingReview ? (
+              <ActivityIndicator
+                color={colors.white}
+                size="small"
+              />
+            ) : (
+              <>
+                <Text
+                  style={[
+                    styles.navButtonText,
+                    styles.navButtonCompleteText,
+                    !workerVerdicts[currentWorkerIndex] && styles.navButtonDisabledText,
+                  ]}>
+                  {currentWorkerIndex === totalWorkers ? 'Confirm Review' : 'Next Worker'}
+                </Text>
+                <Icon
+                  color={!workerVerdicts[currentWorkerIndex] ? '#9ca3af' : colors.white}
+                  name={
+                    currentWorkerIndex === totalWorkers
+                      ? { ios: 'checkmark', android: 'check', web: 'check' }
+                      : { ios: 'chevron.right', android: 'chevron_right', web: 'chevron_right' }
+                  }
+                  size={18}
+                />
+              </>
+            )}
           </Pressable>
         </View>
 
         {/* Unsafe Reason Bottom Sheet Modal */}
         <Modal
-          animationType="fade"
-          onRequestClose={() => setIsUnsafeModalVisible(false)}
+          animationType="slide"
+          onRequestClose={closeModal}
           transparent={true}
           visible={isUnsafeModalVisible}>
           <View style={modalStyles.overlay}>
-            {/* Blurred background construction worker photo */}
-            <Image
-              blurRadius={10}
-              contentFit="cover"
-              source={assets.captureRecentPhoto}
-              style={StyleSheet.absoluteFill}
-            />
-            {/* Dark semi-transparent overlay (bg-black/40) */}
+            {/* Transparent backdrop - tapping outside dismisses */}
             <Pressable
-              onPress={() => setIsUnsafeModalVisible(false)}
-              style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.4)' }]}
+              onPress={closeModal}
+              style={modalStyles.backdrop}
             />
 
-            {/* Bottom Sheet Container (rounded-t-3xl, covers ~70% of screen) */}
-            <View style={modalStyles.sheetContainer}>
-              {/* Drag Handle */}
-              <View style={modalStyles.dragHandleContainer}>
+            {/* Bottom Sheet Container (covers ~70% of screen) */}
+            <Animated.View
+              style={[
+                modalStyles.sheetContainer,
+                { transform: [{ translateY }] },
+              ]}>
+              {/* Drag Handle with PanResponder to pull down and dismiss */}
+              <View
+                {...panResponder.panHandlers}
+                style={modalStyles.dragHandleContainer}>
                 <View style={modalStyles.dragHandle} />
               </View>
 
-              {/* Header Section */}
-              <View style={modalStyles.header}>
+              {/* Header Section with PanResponder */}
+              <View
+                {...panResponder.panHandlers}
+                style={modalStyles.header}>
                 <Text style={modalStyles.title}>Why is this unsafe?</Text>
                 <Text style={modalStyles.subtitle}>Select all that apply</Text>
               </View>
@@ -449,7 +1391,174 @@ export function ReviewDetailScreen() {
                   </Text>
                 </Pressable>
               </View>
+            </Animated.View>
+          </View>
+        </Modal>
+
+        {/* Exit Confirmation Modal */}
+        <Modal
+          animationType="fade"
+          onRequestClose={() => setIsExitConfirmVisible(false)}
+          transparent
+          visible={isExitConfirmVisible}>
+          <View style={confirmStyles.backdrop}>
+            <Pressable
+              accessibilityLabel="Dismiss dialog"
+              accessibilityRole="button"
+              onPress={() => setIsExitConfirmVisible(false)}
+              style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.45)' }]}
+            />
+            <View style={confirmStyles.card}>
+              <View style={confirmStyles.iconBox}>
+                <Icon
+                  color={colors.errorRed}
+                  name={{
+                    ios: 'exclamationmark.triangle.fill',
+                    android: 'warning',
+                    web: 'warning',
+                  }}
+                  size={28}
+                  weight="bold"
+                />
+              </View>
+              <Text style={confirmStyles.title}>Leave Review?</Text>
+              <Text style={confirmStyles.message}>
+                Review is currently in progress. If you leave now, the reviews you have completed so far will be saved.
+              </Text>
+              <View style={confirmStyles.actions}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setIsExitConfirmVisible(false)}
+                  style={({ pressed }) => [confirmStyles.cancelButton, pressed && styles.pressedOpacity]}>
+                  <Text style={confirmStyles.cancelText}>Keep Reviewing</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={handleConfirmLeave}
+                  style={({ pressed }) => [confirmStyles.leaveButton, pressed && styles.pressedOpacity]}>
+                  <Text style={confirmStyles.leaveText}>Leave</Text>
+                </Pressable>
+              </View>
             </View>
+          </View>
+        </Modal>
+
+        {/* Full-Screen Image Zoom Inspection Modal */}
+        <Modal
+          animationType="fade"
+          onRequestClose={closeZoomModal}
+          transparent={true}
+          visible={zoomModalVisible}>
+          <View style={zoomModalStyles.overlay}>
+            {/* Safe Header */}
+            <SafeAreaView edges={['top']} style={zoomModalStyles.safeHeader}>
+              <View style={zoomModalStyles.header}>
+                <View style={zoomModalStyles.headerTitleContainer}>
+                  <Text numberOfLines={1} style={zoomModalStyles.headerTitle}>
+                    {zoomedImage?.title || 'Inspect Image'}
+                  </Text>
+                  <Text style={zoomModalStyles.headerSubtitle}>
+                    Pinch or use buttons below to zoom
+                  </Text>
+                </View>
+                <Pressable
+                  accessibilityLabel="Close image view"
+                  accessibilityRole="button"
+                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  onPress={closeZoomModal}
+                  style={({ pressed }) => [
+                    zoomModalStyles.closeButton,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Icon
+                    color="#ffffff"
+                    name={{ ios: 'xmark', android: 'close', web: 'close' }}
+                    size={20}
+                    weight="bold"
+                  />
+                </Pressable>
+              </View>
+            </SafeAreaView>
+
+            {/* Zoomable Image View */}
+            <ScrollView
+              centerContent
+              contentContainerStyle={zoomModalStyles.scrollContent}
+              maximumZoomScale={4.0}
+              minimumZoomScale={1.0}
+              showsHorizontalScrollIndicator={false}
+              showsVerticalScrollIndicator={false}
+              style={zoomModalStyles.scrollArea}>
+              {zoomedImage?.source && (
+                <Animated.View
+                  style={{
+                    transform: [{ scale: zoomScale }],
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}>
+                  <Image
+                    cachePolicy="memory-disk"
+                    contentFit="contain"
+                    source={zoomedImage.source}
+                    style={zoomModalStyles.zoomedImage}
+                  />
+                </Animated.View>
+              )}
+            </ScrollView>
+
+            {/* Bottom Floating Zoom Controls */}
+            <SafeAreaView edges={['bottom']} style={zoomModalStyles.safeFooter}>
+              <View style={zoomModalStyles.zoomControlsBar}>
+                <Pressable
+                  accessibilityLabel="Zoom out"
+                  accessibilityRole="button"
+                  disabled={zoomScale <= 1}
+                  onPress={handleZoomOut}
+                  style={({ pressed }) => [
+                    zoomModalStyles.controlBtn,
+                    zoomScale <= 1 && zoomModalStyles.controlBtnDisabled,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Icon
+                    color={zoomScale <= 1 ? 'rgba(255,255,255,0.4)' : '#ffffff'}
+                    name={{ ios: 'minus', android: 'remove', web: 'remove' }}
+                    size={20}
+                    weight="bold"
+                  />
+                </Pressable>
+
+                <Pressable
+                  accessibilityLabel="Reset zoom"
+                  accessibilityRole="button"
+                  onPress={handleResetZoom}
+                  style={({ pressed }) => [
+                    zoomModalStyles.resetBtn,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Text style={zoomModalStyles.resetText}>
+                    {zoomScale.toFixed(1)}x • Reset
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityLabel="Zoom in"
+                  accessibilityRole="button"
+                  disabled={zoomScale >= 4}
+                  onPress={handleZoomIn}
+                  style={({ pressed }) => [
+                    zoomModalStyles.controlBtn,
+                    zoomScale >= 4 && zoomModalStyles.controlBtnDisabled,
+                    pressed && styles.pressedOpacity,
+                  ]}>
+                  <Icon
+                    color={zoomScale >= 4 ? 'rgba(255,255,255,0.4)' : '#ffffff'}
+                    name={{ ios: 'plus', android: 'add', web: 'add' }}
+                    size={20}
+                    weight="bold"
+                  />
+                </Pressable>
+              </View>
+            </SafeAreaView>
           </View>
         </Modal>
       </View>
@@ -567,6 +1676,80 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     position: 'relative',
   },
+  loadingPhotoContainer: {
+    alignItems: 'center',
+    backgroundColor: '#f1f5f9',
+    flex: 1,
+    justifyContent: 'center',
+  },
+  loadingPhotoOverlay: {
+    ...StyleSheet.absoluteFill,
+    alignItems: 'center',
+    backgroundColor: 'rgba(241, 245, 249, 0.75)',
+    justifyContent: 'center',
+    zIndex: 5,
+  },
+  errorPhotoContainer: {
+    alignItems: 'center',
+    backgroundColor: '#fff5f5',
+    flex: 1,
+    justifyContent: 'center',
+    padding: 16,
+    gap: 4,
+  },
+  errorPhotoTitle: {
+    color: colors.errorRed,
+    fontSize: 13,
+    fontWeight: '700',
+    marginTop: 4,
+    textAlign: 'center',
+  },
+  errorPhotoSubtitle: {
+    color: colors.textMuted,
+    fontSize: 11,
+    textAlign: 'center',
+    marginBottom: 6,
+  },
+  retryButton: {
+    alignItems: 'center',
+    backgroundColor: colors.primary,
+    borderRadius: 8,
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    marginTop: 2,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.15,
+    shadowRadius: 2,
+    elevation: 2,
+  },
+  retryButtonText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  noPhotoContainer: {
+    alignItems: 'center',
+    backgroundColor: '#f8fafc',
+    flex: 1,
+    justifyContent: 'center',
+    padding: 16,
+    gap: 4,
+  },
+  noPhotoTitle: {
+    color: colors.text,
+    fontSize: 13,
+    fontWeight: '700',
+    marginTop: 4,
+    textAlign: 'center',
+  },
+  noPhotoSubtitle: {
+    color: colors.textMuted,
+    fontSize: 11,
+    textAlign: 'center',
+  },
   badgeContainer: {
     backgroundColor: 'rgba(255, 255, 255, 0.95)',
     borderRadius: 6,
@@ -596,6 +1779,31 @@ const styles = StyleSheet.create({
   actionSection: {
     marginBottom: 16,
   },
+  currentVerdictBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 8,
+    marginBottom: 10,
+    alignSelf: 'center',
+  },
+  currentVerdictSafe: {
+    backgroundColor: '#ecfdf5',
+    borderColor: 'rgba(22, 163, 74, 0.25)',
+    borderWidth: 1,
+  },
+  currentVerdictUnsafe: {
+    backgroundColor: '#fef2f2',
+    borderColor: 'rgba(186, 26, 26, 0.25)',
+    borderWidth: 1,
+  },
+  currentVerdictText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
   actionQuestion: {
     color: colors.text,
     fontSize: 18,
@@ -609,43 +1817,68 @@ const styles = StyleSheet.create({
   },
   unsafeButton: {
     alignItems: 'center',
-    backgroundColor: colors.errorRed,
-    borderRadius: 10,
+    borderRadius: 12,
     flex: 1,
     flexDirection: 'row',
     gap: 8,
-    height: 48,
+    height: 50,
     justifyContent: 'center',
+  },
+  unsafeButtonActive: {
+    backgroundColor: colors.errorRed,
+    borderColor: colors.errorRed,
+    borderWidth: 1.5,
     shadowColor: colors.errorRed,
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.2,
+    shadowOpacity: 0.25,
     shadowRadius: 4,
-    elevation: 2,
+    elevation: 3,
+  },
+  unsafeButtonInactive: {
+    backgroundColor: '#fff5f5',
+    borderColor: '#fca5a5',
+    borderWidth: 1.5,
   },
   safeButton: {
     alignItems: 'center',
-    backgroundColor: colors.successGreen,
-    borderRadius: 10,
+    borderRadius: 12,
     flex: 1,
     flexDirection: 'row',
     gap: 8,
-    height: 48,
+    height: 50,
     justifyContent: 'center',
+  },
+  safeButtonActive: {
+    backgroundColor: colors.successGreen,
+    borderColor: colors.successGreen,
+    borderWidth: 1.5,
     shadowColor: colors.successGreen,
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.2,
+    shadowOpacity: 0.25,
     shadowRadius: 4,
-    elevation: 2,
+    elevation: 3,
+  },
+  safeButtonInactive: {
+    backgroundColor: '#f0fdf4',
+    borderColor: '#86efac',
+    borderWidth: 1.5,
   },
   buttonPressed: {
-    opacity: 0.9,
-    transform: [{ scale: 0.98 }],
+    opacity: 0.85,
   },
   actionButtonText: {
-    color: colors.white,
     fontSize: 16,
     fontWeight: '700',
     letterSpacing: 0.5,
+  },
+  actionButtonTextActive: {
+    color: colors.white,
+  },
+  unsafeTextInactive: {
+    color: colors.errorRed,
+  },
+  safeTextInactive: {
+    color: colors.successGreen,
   },
   // 6. Footer Navigation
   footerNav: {
@@ -669,40 +1902,132 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '500',
   },
-  navButtonNextText: {
+  navButtonNext: {
+    backgroundColor: colors.primary,
+    borderRadius: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  navButtonComplete: {
+    backgroundColor: colors.primary,
+    borderRadius: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  navButtonCompleteText: {
+    color: colors.white,
     fontWeight: '700',
+  },
+  navButtonDisabled: {
+    backgroundColor: '#e5e7eb',
+    borderColor: '#e5e7eb',
+  },
+  navButtonDisabledText: {
+    color: '#9ca3af',
+    fontWeight: '600',
+  },
+  zoomButton: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(24, 28, 34, 0.75)',
+    borderRadius: 6,
+    bottom: 8,
+    elevation: 4,
+    height: 32,
+    justifyContent: 'center',
+    position: 'absolute',
+    right: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.25,
+    shadowRadius: 2,
+    width: 32,
+    zIndex: 10,
+  },
+  confirmReviewButton: {
+    alignItems: 'center',
+    backgroundColor: colors.primary,
+    borderRadius: 10,
+    flexDirection: 'row',
+    gap: 8,
+    height: 48,
+    justifyContent: 'center',
+    marginTop: 14,
+    shadowColor: colors.primary,
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 4,
+    elevation: 3,
+    width: '100%',
+  },
+  confirmReviewButtonText: {
+    color: colors.white,
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: 0.3,
+  },
+  nextWorkerActionButton: {
+    alignItems: 'center',
+    backgroundColor: colors.primary,
+    borderRadius: 10,
+    flexDirection: 'row',
+    gap: 8,
+    height: 48,
+    justifyContent: 'center',
+    marginTop: 14,
+    shadowColor: colors.primary,
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 4,
+    elevation: 3,
+    width: '100%',
+  },
+  nextWorkerActionButtonText: {
+    color: colors.white,
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: 0.3,
   },
 });
 
 const modalStyles = StyleSheet.create({
   overlay: {
+    backgroundColor: 'transparent',
     flex: 1,
     justifyContent: 'flex-end',
+  },
+  backdrop: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'transparent',
   },
   sheetContainer: {
     alignSelf: 'center',
     backgroundColor: '#ffffff',
+    borderColor: '#e5e7eb',
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    elevation: 8,
+    borderWidth: 1,
+    borderBottomWidth: 0,
+    elevation: 20,
     maxHeight: '75%',
     maxWidth: 448,
     paddingBottom: 24,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: -3 },
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: -4 },
     shadowOpacity: 0.15,
-    shadowRadius: 10,
+    shadowRadius: 12,
     width: '100%',
   },
   dragHandleContainer: {
     alignItems: 'center',
-    paddingVertical: 10,
+    justifyContent: 'center',
+    paddingVertical: 14,
+    width: '100%',
   },
   dragHandle: {
-    backgroundColor: '#d1d5db',
-    borderRadius: 2,
-    height: 4,
-    width: 40,
+    backgroundColor: '#cbd5e1',
+    borderRadius: 999,
+    height: 5,
+    width: 48,
   },
   header: {
     paddingBottom: 12,
@@ -752,7 +2077,7 @@ const modalStyles = StyleSheet.create({
     fontWeight: '500',
   },
   optionTextSelected: {
-    color: '#005cad',
+    color: '#0082F0',
     fontWeight: '600',
   },
   checkbox: {
@@ -772,7 +2097,7 @@ const modalStyles = StyleSheet.create({
     marginTop: 2,
   },
   otherInput: {
-    backgroundColor: '#f9fafb',
+    backgroundColor: '#ffffff',
     borderColor: '#e5e7eb',
     borderRadius: 8,
     borderWidth: 1,
@@ -809,6 +2134,179 @@ const modalStyles = StyleSheet.create({
   },
   confirmButtonTextDisabled: {
     color: '#9ca3af',
+  },
+});
+
+const confirmStyles = StyleSheet.create({
+  backdrop: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(0, 0, 0, 0.45)',
+    flex: 1,
+    justifyContent: 'center',
+    padding: 24,
+  },
+  card: {
+    alignItems: 'center',
+    backgroundColor: colors.white,
+    borderColor: '#e5e7eb',
+    borderRadius: 16,
+    borderWidth: 1,
+    elevation: 20,
+    gap: 12,
+    maxWidth: 360,
+    padding: 22,
+    shadowColor: '#000000',
+    shadowOffset: { height: 10, width: 0 },
+    shadowOpacity: 0.25,
+    shadowRadius: 20,
+    width: '100%',
+  },
+  iconBox: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(186, 26, 26, 0.1)',
+    borderRadius: 999,
+    height: 54,
+    justifyContent: 'center',
+    width: 54,
+  },
+  title: {
+    color: colors.text,
+    fontSize: 20,
+    fontWeight: '800',
+    lineHeight: 26,
+    textAlign: 'center',
+  },
+  message: {
+    color: colors.textMuted,
+    fontSize: 14,
+    fontWeight: '500',
+    lineHeight: 21,
+    textAlign: 'center',
+  },
+  actions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 8,
+    width: '100%',
+  },
+  cancelButton: {
+    alignItems: 'center',
+    backgroundColor: '#f3f4f6',
+    borderColor: '#e5e7eb',
+    borderRadius: 10,
+    borderWidth: 1,
+    flex: 1,
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: 10,
+  },
+  cancelText: {
+    color: '#374151',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  leaveButton: {
+    alignItems: 'center',
+    backgroundColor: colors.errorRed,
+    borderRadius: 10,
+    flex: 1,
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: 10,
+  },
+  leaveText: {
+    color: colors.white,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+});
+
+const zoomModalStyles = StyleSheet.create({
+  overlay: {
+    backgroundColor: '#000000',
+    flex: 1,
+  },
+  safeHeader: {
+    backgroundColor: 'rgba(0, 0, 0, 0.85)',
+    zIndex: 20,
+  },
+  header: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+  },
+  headerTitleContainer: {
+    flex: 1,
+    paddingRight: 12,
+  },
+  headerTitle: {
+    color: '#ffffff',
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  headerSubtitle: {
+    color: 'rgba(255, 255, 255, 0.65)',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  closeButton: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    borderRadius: 18,
+    height: 36,
+    justifyContent: 'center',
+    width: 36,
+  },
+  scrollArea: {
+    flex: 1,
+  },
+  scrollContent: {
+    alignItems: 'center',
+    flex: 1,
+    justifyContent: 'center',
+  },
+  zoomedImage: {
+    height: SCREEN_HEIGHT * 0.72,
+    width: SCREEN_WIDTH,
+  },
+  safeFooter: {
+    backgroundColor: 'rgba(0, 0, 0, 0.85)',
+  },
+  zoomControlsBar: {
+    alignItems: 'center',
+    alignSelf: 'center',
+    backgroundColor: 'rgba(30, 30, 30, 0.9)',
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    borderRadius: 24,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 16,
+    marginTop: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 6,
+  },
+  controlBtn: {
+    alignItems: 'center',
+    borderRadius: 16,
+    height: 34,
+    justifyContent: 'center',
+    width: 34,
+  },
+  controlBtnDisabled: {
+    opacity: 0.35,
+  },
+  resetBtn: {
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  resetText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '600',
   },
 });
 

@@ -2,6 +2,7 @@ import { Href, Stack, useFocusEffect, useNavigation, useRouter } from 'expo-rout
 import { Image, ImageSource } from 'expo-image';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Alert,
   BackHandler,
   Modal,
   Pressable,
@@ -12,13 +13,14 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '@/components/ui/Icon';
 import { OtherCapturePhoto, PPEWorkerCapture } from '@/features/capture/types';
 import {
   clearPendingSubmissionReviewCaptures,
+  getPendingResubmissionContext,
   getPendingSubmissionReviewCaptures,
   getPendingSubmissionReviewOtherPhotos,
   getPendingSubmissionReviewSite,
@@ -27,7 +29,26 @@ import {
   setPendingSubmissionReviewSite,
   setPendingSubmissionReviewTarget,
 } from '@/features/submissions/services/pendingSubmissionReview.service';
+import { resubmitWorkerCheck } from '@/features/submissions/services/workerChecks.service';
+import {
+  broadcastNewSubmission,
+} from '@/features/reviews/services/reviews.service';
+import { broadcastNewSubmissionAlert } from '@/services/notifications/notification.service';
+import {
+  attachPhotosToPPESubmission,
+  createPPESubmission,
+  createPPESubmissionHeader,
+} from '@/services/supabase/ppeyeDb.service';
+import { supabase } from '@/services/supabase/client';
+import { submissionCoordinator } from '@/services/submission-coordination/submission-coordinator';
+import { cacheImage, uploadSubmissionImages, validateSubmissionImages } from '@/services/storage';
+import {
+  resubmitUnsafeWorker,
+  saveDraftSubmission,
+} from '@/services/vendor/vendorSubmissions.service';
+import { useAuth } from '@/hooks/useAuth';
 import { locationService } from '@/services/location';
+
 import {
   getSubmissionWeatherMetadata,
   SubmissionWeatherMetadata,
@@ -39,7 +60,20 @@ type WorkerReviewPhoto = {
   front: ImageSource;
   frontUri: string;
   sequenceNo: number;
+  capturedAt?: number;
 };
+
+function formatCaptureTime(timestamp?: number): string {
+  if (!timestamp) return '';
+  const date = new Date(timestamp);
+  let hours = date.getHours();
+  const minutes = date.getMinutes().toString().padStart(2, '0');
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12;
+  hours = hours ? hours : 12;
+  const formattedHours = hours < 10 ? `0${hours}` : `${hours}`;
+  return `${formattedHours}:${minutes} ${ampm}`;
+}
 
 type OtherReviewPhoto = {
   id: string;
@@ -57,34 +91,25 @@ type SubmissionReviewMetadata = {
   weather: SubmissionWeatherMetadata | null;
 };
 
-const sampleWorkerPhotos: WorkerReviewPhoto[] = [
-  {
-    sequenceNo: 1,
-    front: { uri: 'https://lh3.googleusercontent.com/aida/AEtjO1U7K_FAZ2HeXCCuL2GQebrq1USmx1KtyBTKUh84qCcposq_rfrMO_mGEt5NKO_tE0vD_1YOU7KmDn5OKbRgdPKBlaDDg_N_qlBu6Q7nyji0utCKG1CwE_luLM5-0Dj5Ymhp8yHlplc6Hwc_85tfJxvub3rfYZypubfAXG06ivU3WmhMIqCx-fgeN0WTm-oHDpqIITmW0HF-yRkRSG5MFJlfIiKHtfRhlADTEVgkHnPj7fst2ftVOLRAkC0' },
-    frontUri: 'https://lh3.googleusercontent.com/aida/AEtjO1U7K_FAZ2HeXCCuL2GQebrq1USmx1KtyBTKUh84qCcposq_rfrMO_mGEt5NKO_tE0vD_1YOU7KmDn5OKbRgdPKBlaDDg_N_qlBu6Q7nyji0utCKG1CwE_luLM5-0Dj5Ymhp8yHlplc6Hwc_85tfJxvub3rfYZypubfAXG06ivU3WmhMIqCx-fgeN0WTm-oHDpqIITmW0HF-yRkRSG5MFJlfIiKHtfRhlADTEVgkHnPj7fst2ftVOLRAkC0',
-    back: { uri: 'https://lh3.googleusercontent.com/aida-public/AB6AXuDCACqY_pWKKerdF_sB7Hn1kXmpmze_vsM9Q87ByZ-aJv5Ha2Z8QuMUb576RhSLwX7QvXn-YSAcbFDbABHSu8qOec2YFZd_GCjCigDQbej6SFNFFDIryMUYL-MYdfm0Y230WrZ3wggUC3108k7xbp3bJZGgDQa0Rvzy-WEpHRk4zzqFsWYytmrt5Sw_SRZ8sceBzy8HuLNjeuQVk1kJ4qaxQa28BcIR8WAfC8uvlL0bazXbfTuf9vHI' },
-    backUri: 'https://lh3.googleusercontent.com/aida-public/AB6AXuDCACqY_pWKKerdF_sB7Hn1kXmpmze_vsM9Q87ByZ-aJv5Ha2Z8QuMUb576RhSLwX7QvXn-YSAcbFDbABHSu8qOec2YFZd_GCjCigDQbej6SFNFFDIryMUYL-MYdfm0Y230WrZ3wggUC3108k7xbp3bJZGgDQa0Rvzy-WEpHRk4zzqFsWYytmrt5Sw_SRZ8sceBzy8HuLNjeuQVk1kJ4qaxQa28BcIR8WAfC8uvlL0bazXbfTuf9vHI',
-  },
-  {
-    sequenceNo: 2,
-    front: { uri: 'https://lh3.googleusercontent.com/aida-public/AB6AXuCuZxy0Q311kBgLiTS7t5-_L7uaLXsi9HlYUAmSZQECsMALWF-aLrkfYbyn8kf4UqSt_uHq1IhY8uCvjb2N6NKBXCHkv98ED-ffl-lpbEV6W-L7WM-Hn-2dQ5-7tNlgN_hkH0oMEIeKREYM68xHcjdLHd-ikZQWrKvONiJk3x11DK7eJwD75uhgkoHLY6ckPThpYZCuk2t4FRVyenFpUB89i-0dsc5xiJv4TOclt_-JhmesV6uugg9W' },
-    frontUri: 'https://lh3.googleusercontent.com/aida-public/AB6AXuCuZxy0Q311kBgLiTS7t5-_L7uaLXsi9HlYUAmSZQECsMALWF-aLrkfYbyn8kf4UqSt_uHq1IhY8uCvjb2N6NKBXCHkv98ED-ffl-lpbEV6W-L7WM-Hn-2dQ5-7tNlgN_hkH0oMEIeKREYM68xHcjdLHd-ikZQWrKvONiJk3x11DK7eJwD75uhgkoHLY6ckPThpYZCuk2t4FRVyenFpUB89i-0dsc5xiJv4TOclt_-JhmesV6uugg9W',
-    back: { uri: 'https://lh3.googleusercontent.com/aida-public/AB6AXuCUqFlp6mW8hgXcWvLNWmYC53C2Er97cazwOTfMvEVNUPj6DbE4oykqDPIG8kxu5qmgT4jU46fu4-sbK6yhZ4aqJJGehkIqDsjLECr4q10RMx_XWtnU1v1SiRnghGvBFu_XkZeP9Pb5vXuMNyVRNM4Q0vtx2WzUIZIhl9oCSkdsGHyRcQsFAysgEyq5Hifp7mFEpEUhT2rl5_E2rsxArAgkPyJF7xj0A8DOrTPfxUEvUfcAr4sdSOWz' },
-    backUri: 'https://lh3.googleusercontent.com/aida-public/AB6AXuCUqFlp6mW8hgXcWvLNWmYC53C2Er97cazwOTfMvEVNUPj6DbE4oykqDPIG8kxu5qmgT4jU46fu4-sbK6yhZ4aqJJGehkIqDsjLECr4q10RMx_XWtnU1v1SiRnghGvBFu_XkZeP9Pb5vXuMNyVRNM4Q0vtx2WzUIZIhl9oCSkdsGHyRcQsFAysgEyq5Hifp7mFEpEUhT2rl5_E2rsxArAgkPyJF7xj0A8DOrTPfxUEvUfcAr4sdSOWz',
-  },
-];
-
 export function SubmissionReviewScreen() {
   const router = useRouter();
   const navigation = useNavigation();
+  const insets = useSafeAreaInsets();
+  const { user } = useAuth();
   const isExitingToHomeRef = useRef(false);
+
+  const isSubmittingRef = useRef(false);
+  const carouselRef = useRef<ScrollView>(null);
+  const [isVerticalScrollEnabled, setIsVerticalScrollEnabled] = useState(true);
   const { t } = useTranslation('submission');
   const [activeWorkerIndex, setActiveWorkerIndex] = useState(0);
   const [isExitConfirmVisible, setIsExitConfirmVisible] = useState(false);
-  const [siteName, setSiteName] = useState(() => getPendingSubmissionReviewSite());
-  const [siteDraft, setSiteDraft] = useState(() => getPendingSubmissionReviewSite() ?? '');
+  const [siteName, setSiteName] = useState(() => getPendingSubmissionReviewSite() || 'Site-01');
+  const [siteDraft, setSiteDraft] = useState(() => getPendingSubmissionReviewSite() || 'Site-01');
+
   const [isEditingSite, setIsEditingSite] = useState(false);
   const [siteError, setSiteError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [isBuildingWeatherMetadata, setIsBuildingWeatherMetadata] = useState(false);
   const [isLocationServicesPromptVisible, setIsLocationServicesPromptVisible] = useState(false);
   const [submissionMetadata, setSubmissionMetadata] = useState<SubmissionReviewMetadata | null>(
@@ -94,7 +119,7 @@ export function SubmissionReviewScreen() {
   const [workerPhotos, setWorkerPhotos] = useState<WorkerReviewPhoto[]>(() => {
     const pendingCaptures = getPendingSubmissionReviewCaptures();
 
-    return pendingCaptures ? getWorkerPhotosFromCaptures(pendingCaptures) : sampleWorkerPhotos;
+    return pendingCaptures ? getWorkerPhotosFromCaptures(pendingCaptures) : [];
   });
   const [reviewOtherPhotos] = useState<OtherReviewPhoto[]>(() => {
     const pendingOtherPhotos = getPendingSubmissionReviewOtherPhotos();
@@ -155,6 +180,7 @@ export function SubmissionReviewScreen() {
       setSubmissionMetadata(metadata);
       console.warn('Submission metadata unavailable.', error);
       console.log('Submission metadata', JSON.stringify(metadata, null, 2));
+      setIsLocationServicesPromptVisible(true);
     } finally {
       setIsBuildingWeatherMetadata(false);
     }
@@ -223,6 +249,9 @@ export function SubmissionReviewScreen() {
   useFocusEffect(
     useCallback(() => {
       const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (isSubmittingRef.current || isExitingToHomeRef.current) {
+          return false;
+        }
         requestExitToHome();
         return true;
       });
@@ -234,7 +263,7 @@ export function SubmissionReviewScreen() {
   useFocusEffect(
     useCallback(() => {
       const unsubscribe = navigation.addListener('beforeRemove', (event) => {
-        if (isExitingToHomeRef.current) {
+        if (isExitingToHomeRef.current || isSubmittingRef.current) {
           return;
         }
 
@@ -269,31 +298,310 @@ export function SubmissionReviewScreen() {
     });
   }
 
-  function submitForReview() {
-    if (!siteName) {
+  async function submitForReview() {
+    if (isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+
+    // 1. Current Site Validation
+    const trimmedSite = siteName?.trim();
+    if (!trimmedSite) {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
       setSiteError(t('reviewScreen.siteRequired'));
       setIsEditingSite(true);
+      Alert.alert(
+        t('reviewScreen.siteRequired'),
+        t('reviewScreen.siteEmptyHint'),
+      );
       return;
     }
 
-    setPendingSubmissionReviewSite(siteName);
-    console.log(
-      'Submission review state',
-      JSON.stringify(
-        {
-          others: reviewOtherPhotos.map((photo) => photo.uri),
-          metadata: submissionMetadata,
-          site: siteName,
-          workers: workerPhotos.map((worker) => ({
-            backUri: worker.backUri,
-            frontUri: worker.frontUri,
-            sequenceNo: worker.sequenceNo,
-          })),
-        },
-        null,
-        2,
-      ),
-    );
+    // 2. Location Services Validation
+    const isLocationEnabled = await locationService.checkServicesEnabled();
+    if (!isLocationEnabled) {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
+      setIsLocationServicesPromptVisible(true);
+      Alert.alert(
+        t('reviewScreen.locationServicesTitle'),
+        t('reviewScreen.locationRequiredMessage'),
+        [
+          { text: t('reviewScreen.cancel'), style: 'cancel' },
+          {
+            text: t('reviewScreen.turnOnLocation'),
+            onPress: turnOnLocationAndBuildWeatherMetadata,
+          },
+        ]
+      );
+      return;
+    }
+
+    if (!submissionMetadata?.location) {
+      try {
+        const permission = await locationService.checkPermission();
+        const location = permission.granted
+          ? await locationService.getCurrentLocation()
+          : await locationService.askPermissionAndGetCurrentLocation();
+        if (!location?.coords) {
+          throw new Error('Location unavailable');
+        }
+        buildWeatherMetadata();
+      } catch {
+        isSubmittingRef.current = false;
+        setIsSubmitting(false);
+        setIsLocationServicesPromptVisible(true);
+        Alert.alert(
+          t('reviewScreen.locationServicesTitle'),
+          t('reviewScreen.locationRequiredMessage'),
+          [
+            { text: t('reviewScreen.cancel'), style: 'cancel' },
+            {
+              text: t('reviewScreen.turnOnLocation'),
+              onPress: turnOnLocationAndBuildWeatherMetadata,
+            },
+          ]
+        );
+        return;
+      }
+    }
+
+    // Validate submission images against domain rules: require exactly one active FRONT and BACK per worker
+    const validation = await validateSubmissionImages({
+      workers: workerPhotos.map((w) => ({
+        sequenceNo: w.sequenceNo,
+        frontLocalUri: w.frontUri,
+        backLocalUri: w.backUri,
+      })),
+      otherImages: reviewOtherPhotos.map((p) => p.uri),
+    });
+
+    if (!validation.isValid) {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
+      const errorMsg = validation.errors.map((e) => e.message).join('\n');
+      Alert.alert(
+        'Incomplete Photos',
+        `Please ensure all worker inspection photos are complete:\n\n${errorMsg}`,
+        [{ text: 'OK' }]
+      );
+      return;
+    }
+
+    isExitingToHomeRef.current = true;
+
+    const finalSite = trimmedSite;
+    setPendingSubmissionReviewSite(finalSite);
+
+    // Register individual worker check profile for each worker with distinct capture time
+    workerPhotos.forEach((worker, index) => {
+      const workerTimestamp =
+        worker.capturedAt || Date.now() - (workerPhotos.length - index) * 1000;
+
+      resubmitWorkerCheck(worker.sequenceNo, {
+        backUri: worker.backUri,
+        frontUri: worker.frontUri,
+        siteName: finalSite,
+        capturedAt: workerTimestamp,
+      });
+    });
+
+    const resubmissionCtx = getPendingResubmissionContext();
+    // Immediately clear pending captures so returning to camera or start inspection is fresh
+    clearPendingSubmissionReviewCaptures();
+
+    // Background async pipeline: Supabase submission creation -> Storage upload & relationship persistence
+    (async () => {
+      try {
+        if (resubmissionCtx?.submissionId) {
+          // Batch Resubmission flow for Unsafe worker(s)
+          console.log(`[PPEye] Resubmitting ${workerPhotos.length} corrected worker(s) for submission ${resubmissionCtx.submissionId}...`);
+          for (const worker of workerPhotos) {
+            let workerInstId =
+              resubmissionCtx.unsafeWorkers?.find((u) => u.sequenceNo === worker.sequenceNo)?.workerInstanceId ||
+              (resubmissionCtx.sequenceNo === worker.sequenceNo ? resubmissionCtx.workerInstanceId : undefined);
+
+            if (!workerInstId) {
+              const { data: inst } = await supabase
+                .from('ppe_worker_instances')
+                .select('id')
+                .eq('submission_id', resubmissionCtx.submissionId)
+                .eq('sequence_no', worker.sequenceNo)
+                .maybeSingle();
+              workerInstId = inst?.id;
+            }
+
+            if (workerInstId) {
+              if (worker.frontUri) {
+                await resubmitUnsafeWorker(
+                  resubmissionCtx.submissionId,
+                  workerInstId,
+                  'FRONT',
+                  worker.frontUri
+                );
+              }
+              if (worker.backUri) {
+                await resubmitUnsafeWorker(
+                  resubmissionCtx.submissionId,
+                  workerInstId,
+                  'BACK',
+                  worker.backUri
+                );
+              }
+            }
+          }
+          clearPendingSubmissionReviewCaptures();
+          void broadcastNewSubmission(resubmissionCtx.submissionId, {
+            siteName: finalSite,
+            workerCount: resubmissionCtx.unsafeWorkers?.length || 1,
+            vendorName: user?.vendorName || 'ABC Telecom Ltd',
+          });
+          void broadcastNewSubmissionAlert({
+            submissionId: resubmissionCtx.submissionId,
+            siteName: finalSite,
+            workerCount: resubmissionCtx.unsafeWorkers?.length || 1,
+            vendorName: user?.vendorName || 'ABC Telecom Ltd',
+          });
+          return;
+        }
+
+        // Standard New Submission creation:
+        // Create ONE single DB submission header for the entire inspection batch so all workers belong to the same submission
+        console.log(`[PPEye] Creating DB submission record for ${workerPhotos.length} workers...`);
+        const subHeader = await createPPESubmissionHeader({
+          vendorProfileId: user?.vendorProfileId || 1,
+          submittedBy: typeof user?.id === 'number' ? user.id : undefined,
+          siteName: finalSite,
+          metadata: {
+            latitude: submissionMetadata?.location?.latitude ?? null,
+            longitude: submissionMetadata?.location?.longitude ?? null,
+            weather: submissionMetadata?.weather ?? null,
+            workerCount: workerPhotos.length,
+            capturedAt: Date.now(),
+          },
+        });
+
+        if (!subHeader.success || !subHeader.submissionId) {
+          console.warn('[PPEye] Failed to create submission header');
+          return;
+        }
+
+        const currentSubId = subHeader.submissionId;
+        const submittedBy = subHeader.submittedBy || 1;
+
+        // Broadcast immediately upon header registration so Reviewers and Vendors get realtime alerts without waiting for storage uploads
+        void broadcastNewSubmission(currentSubId, {
+          siteName: finalSite,
+          workerCount: workerPhotos.length,
+          vendorName: user?.vendorName || 'ABC Telecom Ltd',
+        });
+        void broadcastNewSubmissionAlert({
+          submissionId: currentSubId,
+          siteName: finalSite,
+          workerCount: workerPhotos.length,
+          vendorName: user?.vendorName || 'ABC Telecom Ltd',
+        });
+
+        // Process all workers under this single submission
+        for (let i = 0; i < workerPhotos.length; i++) {
+          const worker = workerPhotos[i];
+
+          try {
+            // Ensure worker instance exists in DB for this worker under the shared submission
+            const { data: existingInst } = await supabase
+              .from('ppe_worker_instances')
+              .select('id')
+              .eq('submission_id', currentSubId)
+              .eq('sequence_no', worker.sequenceNo)
+              .maybeSingle();
+
+            let workerInstanceId = existingInst?.id;
+            if (!workerInstanceId) {
+              const { data: newInst } = await supabase
+                .from('ppe_worker_instances')
+                .insert({
+                  submission_id: currentSubId,
+                  sequence_no: worker.sequenceNo,
+                })
+                .select('id')
+                .single();
+              workerInstanceId = newInst?.id;
+            }
+
+            if (!workerInstanceId) {
+              console.warn(`[PPEye] Failed to acquire worker instance ID for worker ${worker.sequenceNo}`);
+              continue;
+            }
+
+            // Upload inspection photos to Supabase Storage 'evidence' bucket via Coordinator
+            console.log(`[PPEye] Uploading Worker ${worker.sequenceNo} photos to Supabase Storage (submission_${currentSubId})...`);
+            const coordResult = await submissionCoordinator.submitWorkerEvidence({
+              submissionId: currentSubId,
+              workerInstanceId,
+              workerSequenceNo: worker.sequenceNo,
+              frontLocalUri: worker.frontUri,
+              backLocalUri: worker.backUri,
+              userId: submittedBy,
+            });
+
+            if (coordResult.status !== 'COMPLETE_SUCCESS' || !coordResult.data) {
+              console.warn(`[PPEye] Supabase upload failed for worker ${worker.sequenceNo}:`, coordResult.error?.message);
+              continue;
+            }
+
+            // Immediately register in local cache under storagePath so reviewer can display instantly
+            if (coordResult.data.front?.storagePath && worker.frontUri) {
+              cacheImage(coordResult.data.front.storagePath, worker.frontUri, { isSensitive: true }).catch(() => {});
+            }
+            if (coordResult.data.back?.storagePath && worker.backUri) {
+              cacheImage(coordResult.data.back.storagePath, worker.backUri, { isSensitive: true }).catch(() => {});
+            }
+
+            // Upload other/hazard evidence photos on the first worker iteration
+            if (i === 0 && reviewOtherPhotos && reviewOtherPhotos.length > 0) {
+              for (let oIdx = 0; oIdx < reviewOtherPhotos.length; oIdx++) {
+                const otherP = reviewOtherPhotos[oIdx];
+                try {
+                  const otherRes = await submissionCoordinator.submitOtherEvidence({
+                    submissionId: currentSubId,
+                    sequenceNo: oIdx + 1,
+                    localUri: otherP.uri,
+                    userId: submittedBy,
+                  });
+                  if (otherRes.status === 'COMPLETE_SUCCESS' && otherRes.data?.storagePath) {
+                    cacheImage(otherRes.data.storagePath, otherP.uri, { isSensitive: true }).catch(() => {});
+                  }
+                } catch (otherErr) {
+                  console.warn(`[PPEye] Error uploading other photo #${oIdx + 1}:`, otherErr);
+                }
+              }
+            }
+          } catch (workerErr) {
+            console.error(`[PPEye] Error uploading worker ${worker.sequenceNo}:`, workerErr);
+          }
+        }
+
+        // Immediately broadcast the single multi-worker submission to Reviewer phones via Supabase realtime
+        broadcastNewSubmission(currentSubId);
+        void broadcastNewSubmissionAlert({
+          submissionId: currentSubId,
+          siteName: finalSite,
+          workerCount: workerPhotos.length,
+          vendorName: user?.vendorName || 'ABC Telecom Ltd',
+        });
+
+        // Final broadcast trigger when all worker uploads have settled
+        broadcastNewSubmission();
+      } catch (err) {
+        console.warn('[PPEye] Pipeline sync error (Drive -> Supabase):', err);
+      }
+    })();
+
+    // Clear pending submission context and navigate directly to home screen
+    clearPendingSubmissionReviewCaptures();
+
+    // Navigate directly to the external vendor home screen
+    router.replace('/(external)' as Href);
   }
 
   function updateActiveWorker(offsetX: number) {
@@ -304,7 +612,7 @@ export function SubmissionReviewScreen() {
     const nextIndex = Math.round(offsetX / slideWidth);
     const boundedIndex = Math.max(0, Math.min(workerPhotos.length - 1, nextIndex));
 
-    setActiveWorkerIndex(boundedIndex);
+    setActiveWorkerIndex((prevIndex) => (prevIndex === boundedIndex ? prevIndex : boundedIndex));
   }
 
   function startEditingSite() {
@@ -355,7 +663,8 @@ export function SubmissionReviewScreen() {
         </View>
 
         <ScrollView
-          contentContainerStyle={styles.content}
+          contentContainerStyle={[styles.content, { paddingBottom: 80 + Math.max(insets.bottom, 16) }]}
+          scrollEnabled={isVerticalScrollEnabled}
           showsVerticalScrollIndicator={false}
           style={styles.scroll}>
           <View style={[styles.siteCard, isEditingSite && styles.siteCardEditing]}>
@@ -392,11 +701,11 @@ export function SubmissionReviewScreen() {
                   <>
                     <Text
                       numberOfLines={1}
-                      style={[styles.siteName, !siteName && styles.siteNameEmpty]}>
-                      {siteName ?? t('reviewScreen.noSiteSelected')}
+                      style={[styles.siteName, !siteName?.trim() && styles.siteNameEmpty]}>
+                      {siteName?.trim() || t('reviewScreen.noSiteSelected')}
                     </Text>
                     <Text numberOfLines={1} style={styles.siteHint}>
-                      {siteName ? t('reviewScreen.siteReadyHint') : t('reviewScreen.siteEmptyHint')}
+                      {siteName?.trim() ? t('reviewScreen.siteReadyHint') : t('reviewScreen.siteEmptyHint')}
                     </Text>
                   </>
                 )}
@@ -486,11 +795,18 @@ export function SubmissionReviewScreen() {
 
             <View style={styles.workerMarkers}>
               {workerPhotos.map((worker, index) => (
-                <View
+                <Pressable
                   key={worker.sequenceNo}
-                  style={[
+                  accessibilityLabel={t('reviewScreen.worker', { number: worker.sequenceNo })}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    carouselRef.current?.scrollTo({ x: index * slideWidth, animated: true });
+                    setActiveWorkerIndex(index);
+                  }}
+                  style={({ pressed }) => [
                     styles.workerMarker,
                     index === activeWorkerIndex && styles.workerMarkerActive,
+                    pressed && styles.pressed,
                   ]}
                 />
               ))}
@@ -498,13 +814,23 @@ export function SubmissionReviewScreen() {
 
             <View style={styles.workerCarousel}>
               <ScrollView
+                ref={carouselRef}
                 contentContainerStyle={styles.workerTrack}
                 decelerationRate="fast"
+                directionalLockEnabled
                 horizontal
-                onMomentumScrollEnd={(event) =>
-                  updateActiveWorker(event.nativeEvent.contentOffset.x)
-                }
+                nestedScrollEnabled
+                onMomentumScrollEnd={(event) => {
+                  setIsVerticalScrollEnabled(true);
+                  updateActiveWorker(event.nativeEvent.contentOffset.x);
+                }}
+                onScroll={(event) => {
+                  updateActiveWorker(event.nativeEvent.contentOffset.x);
+                }}
+                onScrollBeginDrag={() => setIsVerticalScrollEnabled(false)}
+                onScrollEndDrag={() => setIsVerticalScrollEnabled(true)}
                 pagingEnabled
+                scrollEventThrottle={16}
                 showsHorizontalScrollIndicator={false}
                 snapToInterval={slideWidth}
                 snapToAlignment="start">
@@ -513,6 +839,37 @@ export function SubmissionReviewScreen() {
                     key={worker.sequenceNo}
                     style={[styles.workerSlide, { width: slideWidth }]}>
                     <View style={styles.workerCard}>
+                      <View style={styles.workerCardHeader}>
+                        <View style={styles.workerBadgeRow}>
+                          <View style={styles.workerBadge}>
+                            <Icon
+                              color={colors.primary}
+                              name={{ ios: 'person.fill', android: 'person', web: 'person' }}
+                              size={14}
+                              weight="bold"
+                            />
+                            <Text style={styles.workerBadgeText}>
+                              {t('reviewScreen.worker', { number: worker.sequenceNo })}
+                            </Text>
+                          </View>
+                          {worker.capturedAt ? (
+                            <View style={styles.captureTimeBadge}>
+                              <Icon
+                                color={colors.primary}
+                                name={{ ios: 'clock.fill', android: 'schedule', web: 'schedule' }}
+                                size={12}
+                              />
+                              <Text style={styles.captureTimeText}>
+                                {formatCaptureTime(worker.capturedAt)}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text style={styles.workerPhotoCount}>
+                          {t('reviewScreen.twoPhotos')}
+                        </Text>
+                      </View>
+
                       <View style={styles.photoGrid}>
                         <View style={styles.photoColumn}>
                           <ReviewPhoto
@@ -527,6 +884,7 @@ export function SubmissionReviewScreen() {
                           />
                         </View>
                       </View>
+
                       <View style={styles.cardStatus}>
                         <Icon
                           color={colors.safe}
@@ -535,11 +893,12 @@ export function SubmissionReviewScreen() {
                             android: 'check_circle',
                             web: 'check_circle',
                           }}
-                          size={20}
+                          size={18}
                           weight="bold"
                         />
                         <Text style={styles.cardStatusText}>{t('reviewScreen.photoPairReady')}</Text>
                       </View>
+
                       <View style={styles.workerActions}>
                         <Pressable
                           accessibilityRole="button"
@@ -550,13 +909,13 @@ export function SubmissionReviewScreen() {
                             pressed && styles.pressed,
                           ]}>
                           <Icon
-                            color={colors.actionBlue}
+                            color={colors.primary}
                             name={{
                               ios: 'camera.rotate.fill',
                               android: 'flip_camera_android',
                               web: 'flip_camera_android',
                             }}
-                            size={17}
+                            size={18}
                             weight="bold"
                           />
                           <Text style={styles.retakeText}>{t('reviewScreen.retake')}</Text>
@@ -572,7 +931,7 @@ export function SubmissionReviewScreen() {
                           <Icon
                             color={colors.danger}
                             name={{ ios: 'trash', android: 'delete', web: 'delete' }}
-                            size={17}
+                            size={18}
                             weight="semibold"
                           />
                           <Text style={styles.removeText}>{t('reviewScreen.remove')}</Text>
@@ -589,7 +948,7 @@ export function SubmissionReviewScreen() {
               onPress={continueCapture}
               style={({ pressed }) => [styles.continueButton, pressed && styles.pressed]}>
               <Icon
-                color={colors.actionBlue}
+                color={colors.primary}
                 name={{ ios: 'camera.fill', android: 'add_a_photo', web: 'add_a_photo' }}
                 size={20}
                 weight="bold"
@@ -610,7 +969,12 @@ export function SubmissionReviewScreen() {
 
             <ScrollView
               contentContainerStyle={styles.otherStrip}
+              directionalLockEnabled
               horizontal
+              nestedScrollEnabled
+              onMomentumScrollEnd={() => setIsVerticalScrollEnabled(true)}
+              onScrollBeginDrag={() => setIsVerticalScrollEnabled(false)}
+              onScrollEndDrag={() => setIsVerticalScrollEnabled(true)}
               showsHorizontalScrollIndicator={false}>
               {reviewOtherPhotos.map((photo) => (
                 <Image key={photo.id} contentFit="cover" source={photo.source} style={styles.otherPhoto} />
@@ -631,14 +995,18 @@ export function SubmissionReviewScreen() {
           </View>
         </ScrollView>
 
-        <View style={styles.submitBar}>
+        <View style={[styles.submitBar, { paddingBottom: Math.max(insets.bottom, 16) }]}>
           <Pressable
             accessibilityRole="button"
+            disabled={isSubmitting}
             onPress={submitForReview}
-            style={({ pressed }) => [styles.submitButton, pressed && styles.pressed]}>
-            <Text style={styles.submitText}>{t('reviewScreen.submit')}</Text>
+            style={({ pressed }) => [styles.submitButton, (pressed || isSubmitting) && styles.pressed]}>
+            <Text style={styles.submitText}>
+              {isSubmitting ? 'Submitting...' : t('reviewScreen.submit')}
+            </Text>
           </Pressable>
         </View>
+
 
         <Modal
           animationType="fade"
@@ -646,6 +1014,12 @@ export function SubmissionReviewScreen() {
           transparent
           visible={isExitConfirmVisible}>
           <View style={styles.confirmBackdrop}>
+            <Pressable
+              accessibilityLabel="Dismiss dialog"
+              accessibilityRole="button"
+              onPress={() => setIsExitConfirmVisible(false)}
+              style={StyleSheet.absoluteFill}
+            />
             <View style={styles.confirmCard}>
               <View style={styles.confirmIcon}>
                 <Icon
@@ -692,6 +1066,7 @@ function getWorkerPhotosFromCaptures(captures: PPEWorkerCapture[]) {
       front: { uri: capture.frontUri ?? '' },
       frontUri: capture.frontUri ?? '',
       sequenceNo: capture.sequenceNo,
+      capturedAt: capture.capturedAt ?? Date.now(),
     }));
 }
 
@@ -700,6 +1075,7 @@ function getCapturesFromWorkerPhotos(workers: WorkerReviewPhoto[]): PPEWorkerCap
     backUri: worker.backUri,
     frontUri: worker.frontUri,
     sequenceNo: worker.sequenceNo,
+    capturedAt: worker.capturedAt,
   }));
 }
 
@@ -763,7 +1139,7 @@ const colors = {
   borderStrong: '#c0c7d5',
   danger: '#DC2626',
   photoStage: '#101214',
-  primary: '#005cad',
+  primary: '#0082F0',
   safe: '#16A34A',
   siteSurface: '#E6F3FE',
   surface: '#fcf9f8',
@@ -828,7 +1204,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     gap: 12,
     padding: 16,
-    shadowColor: '#005cad',
+    shadowColor: '#0082F0',
     shadowOffset: { height: 8, width: 0 },
     shadowOpacity: 0.08,
     shadowRadius: 18,
@@ -849,7 +1225,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 12,
     padding: 14,
-    shadowColor: '#005cad',
+    shadowColor: '#0082F0',
     shadowOffset: { height: 8, width: 0 },
     shadowOpacity: 0.08,
     shadowRadius: 16,
@@ -1028,20 +1404,20 @@ const styles = StyleSheet.create({
   workerMarkers: {
     alignItems: 'center',
     flexDirection: 'row',
-    gap: 7,
+    gap: 8,
     justifyContent: 'center',
-    paddingBottom: 4,
-    paddingTop: 2,
+    paddingBottom: 6,
+    paddingTop: 4,
   },
   workerMarker: {
-    backgroundColor: colors.borderStrong,
+    backgroundColor: '#D1D5DB',
     borderRadius: 999,
-    height: 3,
-    width: 28,
+    height: 5,
+    width: 24,
   },
   workerMarkerActive: {
-    backgroundColor: colors.actionBlue,
-    height: 4,
+    backgroundColor: colors.primary,
+    height: 5,
     width: 36,
   },
   workerCarousel: {
@@ -1055,28 +1431,77 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
   },
   workerCard: {
-    backgroundColor: colors.photoStage,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
-    borderRadius: 12,
+    backgroundColor: colors.white,
+    borderColor: 'rgba(0, 92, 173, 0.12)',
+    borderRadius: 16,
     borderWidth: 1,
-    padding: 10,
-    shadowColor: '#101214',
-    shadowOffset: { height: 10, width: 0 },
-    shadowOpacity: 0.16,
-    shadowRadius: 18,
+    padding: 14,
+    shadowColor: '#0082F0',
+    shadowOffset: { height: 4, width: 0 },
+    shadowOpacity: 0.06,
+    shadowRadius: 14,
+    elevation: 2,
+  },
+  workerCardHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  workerBadgeRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 8,
+  },
+  captureTimeBadge: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(0, 92, 173, 0.06)',
+    borderColor: 'rgba(0, 92, 173, 0.12)',
+    borderRadius: 8,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  captureTimeText: {
+    color: colors.primary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  workerBadge: {
+    alignItems: 'center',
+    backgroundColor: colors.siteSurface,
+    borderColor: 'rgba(0, 92, 173, 0.12)',
+    borderRadius: 8,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  workerBadgeText: {
+    color: colors.primary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  workerPhotoCount: {
+    color: colors.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
   },
   photoGrid: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
+    gap: 10,
   },
   photoColumn: {
-    width: '48.5%',
+    flex: 1,
   },
   photoFrame: {
     aspectRatio: 9 / 16,
-    backgroundColor: '#171b20',
-    borderColor: 'rgba(255, 255, 255, 0.16)',
-    borderRadius: 10,
+    backgroundColor: colors.surfaceLow,
+    borderColor: colors.border,
+    borderRadius: 12,
     borderWidth: 1,
     overflow: 'hidden',
     position: 'relative',
@@ -1087,6 +1512,7 @@ const styles = StyleSheet.create({
   },
   photoFallback: {
     alignItems: 'center',
+    backgroundColor: colors.surfaceLow,
     gap: 8,
     height: '100%',
     justifyContent: 'center',
@@ -1100,37 +1526,39 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
   photoLabel: {
-    backgroundColor: 'rgba(0, 0, 0, 0.62)',
-    borderColor: 'rgba(255, 255, 255, 0.18)',
+    alignItems: 'center',
+    backgroundColor: 'rgba(16, 24, 40, 0.72)',
+    borderColor: 'rgba(255, 255, 255, 0.24)',
     borderRadius: 999,
     borderWidth: 1,
-    bottom: 10,
-    left: 10,
+    bottom: 8,
+    left: 8,
     paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingVertical: 4,
     position: 'absolute',
   },
   photoLabelText: {
     color: colors.white,
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: '700',
+    letterSpacing: 0.3,
     lineHeight: 14,
   },
   cardStatus: {
     alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-    borderColor: 'rgba(255, 255, 255, 0.1)',
-    borderRadius: 8,
+    backgroundColor: '#ECFDF5',
+    borderColor: 'rgba(22, 163, 74, 0.24)',
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 8,
     justifyContent: 'center',
-    marginTop: 10,
-    minHeight: 38,
+    marginTop: 12,
+    minHeight: 40,
     paddingHorizontal: 12,
   },
   cardStatusText: {
-    color: colors.white,
+    color: '#15803D',
     fontSize: 13,
     fontWeight: '700',
     lineHeight: 18,
@@ -1142,49 +1570,55 @@ const styles = StyleSheet.create({
   },
   workerActionButton: {
     alignItems: 'center',
-    borderRadius: 8,
+    borderRadius: 10,
+    borderWidth: 1,
     flex: 1,
     flexDirection: 'row',
-    gap: 7,
+    gap: 8,
     justifyContent: 'center',
-    minHeight: 42,
-    paddingHorizontal: 10,
+    minHeight: 44,
+    paddingHorizontal: 12,
   },
   retakeButton: {
-    backgroundColor: colors.white,
+    backgroundColor: colors.siteSurface,
+    borderColor: 'rgba(0, 92, 173, 0.16)',
   },
   removeButton: {
-    backgroundColor: 'rgba(220, 38, 38, 0.12)',
-    borderColor: 'rgba(248, 113, 113, 0.24)',
-    borderWidth: 1,
+    backgroundColor: '#FEF2F2',
+    borderColor: 'rgba(220, 38, 38, 0.2)',
   },
   retakeText: {
-    color: colors.actionBlue,
+    color: colors.primary,
     fontSize: 13,
-    fontWeight: '800',
+    fontWeight: '700',
     lineHeight: 18,
   },
   removeText: {
-    color: '#F87171',
+    color: colors.danger,
     fontSize: 13,
-    fontWeight: '800',
+    fontWeight: '700',
     lineHeight: 18,
   },
   continueButton: {
     alignItems: 'center',
-    borderColor: colors.actionBlue,
-    borderRadius: 8,
-    borderWidth: 2,
+    backgroundColor: colors.white,
+    borderColor: 'rgba(0, 92, 173, 0.28)',
+    borderRadius: 12,
+    borderWidth: 1.5,
     flexDirection: 'row',
     gap: 8,
     height: 48,
     justifyContent: 'center',
-    marginTop: 8,
+    marginTop: 12,
+    shadowColor: '#0082F0',
+    shadowOffset: { height: 2, width: 0 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
   },
   continueText: {
-    color: colors.actionBlue,
+    color: colors.primary,
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: '700',
     lineHeight: 20,
   },
   otherStrip: {
@@ -1219,14 +1653,18 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
   submitBar: {
+    alignSelf: 'center',
     backgroundColor: 'rgba(252, 249, 248, 0.94)',
     borderTopColor: colors.border,
     borderTopWidth: 1,
     bottom: 0,
     left: 0,
-    padding: 16,
+    maxWidth: 448,
+    paddingHorizontal: 16,
+    paddingTop: 12,
     position: 'absolute',
     right: 0,
+    width: '100%',
   },
   submitButton: {
     alignItems: 'center',
@@ -1247,7 +1685,7 @@ const styles = StyleSheet.create({
   },
   confirmBackdrop: {
     alignItems: 'center',
-    backgroundColor: 'rgba(16, 18, 20, 0.52)',
+    backgroundColor: 'transparent',
     flex: 1,
     justifyContent: 'center',
     padding: 24,
@@ -1255,14 +1693,17 @@ const styles = StyleSheet.create({
   confirmCard: {
     alignItems: 'center',
     backgroundColor: colors.white,
+    borderColor: colors.border,
     borderRadius: 14,
+    borderWidth: 1,
+    elevation: 20,
     gap: 12,
     maxWidth: 360,
     padding: 20,
     shadowColor: '#000000',
-    shadowOffset: { height: 18, width: 0 },
-    shadowOpacity: 0.24,
-    shadowRadius: 28,
+    shadowOffset: { height: 10, width: 0 },
+    shadowOpacity: 0.2,
+    shadowRadius: 20,
     width: '100%',
   },
   confirmIcon: {

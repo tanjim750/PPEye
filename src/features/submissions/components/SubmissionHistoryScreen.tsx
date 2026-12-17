@@ -1,33 +1,224 @@
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { Href, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Image } from 'expo-image';
-import { useEffect, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  BackHandler,
+  Dimensions,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '@/components/ui/Icon';
-import { useWorkerChecks } from '@/features/submissions/services/workerChecks.service';
+import { assets } from '@/constants/assets';
+import {
+  formatWorkerCheckTime,
+  formatWorkerCheckTitle,
+  useWorkerChecks,
+  WorkerCheck,
+} from '@/features/submissions/services/workerChecks.service';
+import {
+  setPendingResubmissionContext,
+  setPendingSubmissionReviewSite,
+  setPendingSubmissionReviewTarget,
+} from '@/features/submissions/services/pendingSubmissionReview.service';
+import { SubmissionDetailsBottomSheet } from '@/features/submissions/components/SubmissionDetailsBottomSheet';
+
+type HistoryTab = 'all' | 'pending' | 'unsafe';
+
+const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
+
+const reasonIcons: Record<string, { ios: string; android: string; web: string }> = {
+  anchorage: { ios: 'anchor', android: 'anchor', web: 'anchor' },
+  harness: { ios: 'figure.stand', android: 'accessibility_new', web: 'accessibility_new' },
+  helmet: { ios: 'wrench.and.screwdriver', android: 'construction', web: 'construction' },
+  lanyard: { ios: 'link', android: 'link', web: 'link' },
+  other: { ios: 'ellipsis', android: 'more_horiz', web: 'more_horiz' },
+  shoes: { ios: 'shoeprints.fill', android: 'directions_walk', web: 'directions_walk' },
+};
+
+function HistoryCheckThumbnail({ check }: { check: WorkerCheck }) {
+  const directUri = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
+  const [sourceUri, setSourceUri] = useState<string | null>(directUri);
+
+  useEffect(() => {
+    const currentDirect = check.image?.uri || check.workerReviews?.find((w) => w.frontUri || w.backUri)?.frontUri || check.workerReviews?.find((w) => w.backUri)?.backUri || null;
+    if (currentDirect) {
+      setSourceUri(currentDirect);
+      return;
+    }
+    let isCancelled = false;
+    async function resolveThumb() {
+      const subId = check.submissionId || Number(String(check.id).replace(/\D/g, ''));
+      if (subId && !isNaN(subId)) {
+        try {
+          const { getSubmissionWorkerPhotos, supabaseStorageService } = require('@/services/storage/supabase-storage.client');
+          const photosMap: Map<string, string> = await getSubmissionWorkerPhotos(subId);
+          let photoPath: string | null = null;
+          if (photosMap && photosMap.size > 0) {
+            const first = Array.from(photosMap.values())[0];
+            photoPath = typeof first === 'string' ? first : null;
+          }
+          if (photoPath && !isCancelled) {
+            const { getCachedImageUriSync } = require('@/utils/image');
+            const localCached = getCachedImageUriSync(photoPath);
+            if (localCached && (Platform.OS !== 'web' || !localCached.startsWith('file://'))) {
+              setSourceUri(localCached);
+              check.image = { uri: localCached };
+              return;
+            }
+            const bucket = photoPath.startsWith('users/') ? 'avatars' : 'evidence';
+            const signedRes = await supabaseStorageService.createSignedUrl(bucket, photoPath, 86400 * 7);
+            const urlStr = typeof signedRes === 'string' ? signedRes : signedRes?.signedUrl;
+            if (urlStr && typeof urlStr === 'string' && urlStr.startsWith('http') && !isCancelled) {
+              setSourceUri(urlStr);
+              check.image = { uri: urlStr };
+            }
+          }
+        } catch {}
+      }
+    }
+    void resolveThumb();
+    return () => {
+      isCancelled = true;
+    };
+  }, [check.image?.uri, check.id, check.submissionId]);
+
+  if (sourceUri) {
+    return (
+      <Image
+        cachePolicy="memory-disk"
+        source={{ uri: sourceUri }}
+        style={styles.thumbnail}
+      />
+    );
+  }
+
+  return (
+    <View style={styles.pendingThumbnail}>
+      <Icon
+        color={colors.outlineVariant}
+        name={{ ios: 'clock', android: 'schedule', web: 'schedule' }}
+        size={24}
+      />
+    </View>
+  );
+}
 
 export function SubmissionHistoryScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ filter?: string }>();
-  const { t } = useTranslation('home');
-  const { safeChecks, pendingChecks } = useWorkerChecks();
+  const insets = useSafeAreaInsets();
+  const params = useLocalSearchParams<{ filter?: string; submissionId?: string; workerNumber?: string }>();
+  const { t, i18n } = useTranslation('home');
+  const { safeChecks, pendingChecks, unsafeChecks, resubmitWorkerCheck } = useWorkerChecks();
 
-  // "ALL" tab shows safe workers; "Pending" tab shows pending review workers
-  const initialTab = params.filter === 'pending' ? 'pending' : 'all';
-  const [activeTab, setActiveTab] = useState<'all' | 'pending'>(initialTab);
+  const handleGoHome = useCallback(() => {
+    router.replace('/(external)' as Href);
+  }, [router]);
+
+  useFocusEffect(
+    useCallback(() => {
+      const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+        handleGoHome();
+        return true;
+      });
+
+      return () => {
+        subscription.remove();
+      };
+    }, [handleGoHome])
+  );
+
+  // Tabs: "all" (safe workers), "pending" (awaiting review), "unsafe" (action required)
+  const initialTab: HistoryTab =
+    params.filter === 'pending'
+      ? 'pending'
+      : params.filter === 'unsafe'
+        ? 'unsafe'
+        : 'all';
+  const [activeTab, setActiveTab] = useState<HistoryTab>(initialTab);
 
   useEffect(() => {
     if (params.filter === 'pending') {
       setActiveTab('pending');
+    } else if (params.filter === 'unsafe') {
+      setActiveTab('unsafe');
     } else {
       setActiveTab('all');
     }
   }, [params.filter]);
 
+  // Modal bottom sheet states
+  const [selectedItem, setSelectedItem] = useState<WorkerCheck | null>(null);
+  const [isDetailsModalVisible, setIsDetailsModalVisible] = useState(false);
+
+  function openDetailsModal(item: WorkerCheck) {
+    setSelectedItem(item);
+    setIsDetailsModalVisible(true);
+  }
+
+  // Auto-open specific submission details if passed via query params
+  const hasAutoOpenedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (params.submissionId && hasAutoOpenedRef.current !== String(params.submissionId)) {
+      const match = [...safeChecks, ...pendingChecks, ...unsafeChecks].find(
+        (c) => String(c.submissionId) === String(params.submissionId) || c.id === String(params.submissionId)
+      );
+      if (match) {
+        hasAutoOpenedRef.current = String(params.submissionId);
+        setSelectedItem(match);
+        setIsDetailsModalVisible(true);
+      }
+    }
+  }, [params.submissionId, safeChecks, pendingChecks, unsafeChecks]);
+
+  function closeModal() {
+    setIsDetailsModalVisible(false);
+    setSelectedItem(null);
+    if (params.submissionId) {
+      router.setParams({ submissionId: '' });
+    }
+  }
+
+  function handleFixAndResubmit(item: WorkerCheck) {
+    closeModal();
+    const unsafeWorkers =
+      item.workerReviews?.filter((w) => w.status === 'unsafe') || [];
+
+    setPendingResubmissionContext({
+      submissionId: item.submissionId,
+      unsafeWorkers: unsafeWorkers.map((w) => ({
+        workerInstanceId: w.workerInstanceId!,
+        sequenceNo: w.sequenceNo,
+      })),
+      sequenceNo: unsafeWorkers[0]?.sequenceNo || 1,
+      workerInstanceId: unsafeWorkers[0]?.workerInstanceId,
+    });
+
+    setPendingSubmissionReviewTarget({
+      workerNumber: unsafeWorkers[0]?.sequenceNo || 1,
+      side: 'FRONT',
+    });
+    setPendingSubmissionReviewSite(item.siteName || '');
+    router.push('/continuous-ppe-capture' as Href);
+  }
+
   // Both lists are sorted chronologically (latest time first)
-  const displayedList = activeTab === 'all' ? safeChecks : pendingChecks;
+  const displayedList = (
+    activeTab === 'all'
+      ? safeChecks
+      : activeTab === 'pending'
+        ? pendingChecks
+        : unsafeChecks
+  )
+    .slice()
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -37,7 +228,7 @@ export function SubmissionHistoryScreen() {
           <Pressable
             accessibilityLabel="Go back"
             accessibilityRole="button"
-            onPress={() => router.back()}
+            onPress={handleGoHome}
             style={({ pressed }) => [styles.backButton, pressed && styles.pressedOpacity]}>
             <Icon
               color={colors.primary}
@@ -49,24 +240,19 @@ export function SubmissionHistoryScreen() {
           <View style={styles.headerPlaceholder} />
         </View>
 
-        {/* Tab Segment Controls: "All History" and "All pending" */}
+        {/* Tab Segment Controls: "All History", "All pending", and "All Unsafe" */}
         <View style={styles.tabContainer}>
           <Pressable
             accessibilityRole="button"
             onPress={() => setActiveTab('all')}
             style={[styles.tabButton, activeTab === 'all' && styles.tabButtonActive]}>
-            <Text style={[styles.tabButtonText, activeTab === 'all' && styles.tabButtonTextActive]}>
+            <Text
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+              numberOfLines={1}
+              style={[styles.tabButtonText, activeTab === 'all' && styles.tabButtonTextActive]}>
               {t('external.history.allTab', { defaultValue: 'All History' })}
             </Text>
-            <View style={[styles.tabBadge, activeTab === 'all' && styles.tabBadgeActive]}>
-              <Text
-                style={[
-                  styles.tabBadgeText,
-                  activeTab === 'all' && styles.tabBadgeTextActive,
-                ]}>
-                {safeChecks.length}
-              </Text>
-            </View>
           </Pressable>
 
           <Pressable
@@ -74,39 +260,55 @@ export function SubmissionHistoryScreen() {
             onPress={() => setActiveTab('pending')}
             style={[styles.tabButton, activeTab === 'pending' && styles.tabButtonActive]}>
             <Text
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+              numberOfLines={1}
               style={[
                 styles.tabButtonText,
                 activeTab === 'pending' && styles.tabButtonTextActive,
               ]}>
               {t('external.history.pendingTab', { defaultValue: 'All pending' })}
             </Text>
-            <View style={[styles.tabBadge, activeTab === 'pending' && styles.tabBadgeActive]}>
-              <Text
-                style={[
-                  styles.tabBadgeText,
-                  activeTab === 'pending' && styles.tabBadgeTextActive,
-                ]}>
-                {pendingChecks.length}
-              </Text>
-            </View>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setActiveTab('unsafe')}
+            style={[styles.tabButton, activeTab === 'unsafe' && styles.tabButtonActive]}>
+            <Text
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+              numberOfLines={1}
+              style={[
+                styles.tabButtonText,
+                activeTab === 'unsafe' && styles.tabButtonTextActive,
+              ]}>
+              {t('external.history.unsafeTab', { defaultValue: 'All Unsafe' })}
+            </Text>
           </Pressable>
         </View>
 
-        {/* Info & Sorting Subtitle */}
-        <View style={styles.infoBanner}>
-          <Icon
-            color={colors.textMuted}
-            name={{ ios: 'arrow.up.arrow.down', android: 'sort', web: 'sort' }}
-            size={14}
-          />
-          <Text style={styles.infoText}>
-            {activeTab === 'all'
-              ? t('external.history.safeSub')
-              : t('external.history.pendingSub')}
-          </Text>
-        </View>
+        {/* Floating Counter Badge for Pending Checks (matches Reviewer floating pill) */}
+        {activeTab === 'pending' && pendingChecks.length > 0 && (
+          <View style={styles.floatingBadgeContainer}>
+            <View style={styles.floatingBadge}>
+              <Icon
+                color="#ca8a04"
+                name={{ ios: 'clock.fill', android: 'schedule', web: 'schedule' }}
+                size={14}
+                weight="bold"
+              />
+              <Text style={styles.floatingBadgeText}>
+                {t('external.history.waitingCount', {
+                  count: pendingChecks.length,
+                  defaultValue: `${pendingChecks.length} waiting for review`,
+                })}
+              </Text>
+            </View>
+          </View>
+        )}
 
-        {/* Worker Cards Feed (Sorted by time) */}
+        {/* Worker Cards Feed (Sorted chronologically by time) */}
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
@@ -120,8 +322,10 @@ export function SubmissionHistoryScreen() {
               />
               <Text style={styles.emptyText}>
                 {activeTab === 'all'
-                  ? t('external.history.noSafe')
-                  : t('external.history.noPending')}
+                  ? t('external.history.noSafe', { defaultValue: 'No safe records found' })
+                  : activeTab === 'pending'
+                    ? t('external.history.noPending', { defaultValue: 'No pending submissions' })
+                    : t('external.history.noUnsafe', { defaultValue: 'No unsafe records found' })}
               </Text>
             </View>
           ) : (
@@ -133,52 +337,45 @@ export function SubmissionHistoryScreen() {
                 return (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityState={{ disabled: isSafe }}
-                    disabled={isSafe}
                     key={item.id}
-                    onPress={
-                      !isSafe && item.status === 'unsafe'
-                        ? () => router.push('/submission-details')
-                        : undefined
-                    }
+                    onPress={() => openDetailsModal(item)}
                     style={({ pressed }) => [
                       styles.feedRow,
                       index < displayedList.length - 1 && styles.feedDivider,
-                      pressed && !isSafe && styles.pressed,
+                      pressed && styles.pressed,
                     ]}>
-                    {item.image ? (
-                      <Image source={item.image} style={styles.thumbnail} />
-                    ) : (
-                      <View style={styles.pendingThumbnail}>
-                        <Icon
-                          color={colors.outlineVariant}
-                          name={{ ios: 'clock', android: 'schedule', web: 'schedule' }}
-                          size={24}
-                        />
-                      </View>
-                    )}
+                    <HistoryCheckThumbnail check={item} />
 
                     <View style={styles.feedCopy}>
                       <View style={styles.feedTitleRow}>
                         <Text numberOfLines={1} style={styles.workerName}>
-                          {t(`external.recent.${item.titleKey}`, {
-                            defaultValue: `Worker #${item.workerNumber}`,
-                          })}
+                          {formatWorkerCheckTitle(item, t, i18n.language)}
                         </Text>
                         <Text style={styles.time}>
-                          {t(`external.recent.${item.timeKey}`, { defaultValue: item.timeKey })}
+                          {formatWorkerCheckTime(item, t)}
                         </Text>
                       </View>
+
+                      {/* Workers count summary text - matches Reviewer side */}
+                      {item.workerReviews && item.workerReviews.length > 0 && (
+                        <Text style={styles.workerSummaryText}>
+                          {activeTab === 'unsafe' || (activeTab === 'all' && item.status === 'unsafe' && !item.workerReviews.some(w => w.status === 'safe'))
+                            ? `${item.workerReviews.filter((w) => w.status === 'unsafe').length} of ${item.workerCount || item.workerReviews.length} workers unsafe`
+                            : activeTab === 'all'
+                            ? `${item.workerReviews.filter((w) => w.status === 'safe').length} of ${item.workerCount || item.workerReviews.length} workers safe`
+                            : `${item.workerCount || item.workerReviews.length} workers pending review`}
+                        </Text>
+                      )}
 
                       <View style={styles.metaRow}>
                         <View
                           style={[
                             styles.statusChip,
-                            item.status === 'safe' && styles.safeChip,
-                            item.status === 'unsafe' && styles.unsafeChip,
+                            (activeTab === 'all' || (item.status === 'safe' && activeTab !== 'unsafe')) && styles.safeChip,
+                            (activeTab === 'unsafe' || (item.status === 'unsafe' && activeTab !== 'all')) && styles.unsafeChip,
                             item.status === 'review' && styles.reviewChip,
                           ]}>
-                          {item.status === 'safe' ? (
+                          {activeTab === 'all' || (item.status === 'safe' && activeTab !== 'unsafe') ? (
                             <Icon
                               color={colors.successGreen}
                               name={{
@@ -188,7 +385,7 @@ export function SubmissionHistoryScreen() {
                               }}
                               size={12}
                             />
-                          ) : item.status === 'unsafe' ? (
+                          ) : activeTab === 'unsafe' || item.status === 'unsafe' ? (
                             <Icon
                               color={colors.error}
                               name={{
@@ -200,19 +397,23 @@ export function SubmissionHistoryScreen() {
                             />
                           ) : (
                             <Icon
-                              color={colors.tertiaryContainer}
-                              name={{ ios: 'clock', android: 'schedule', web: 'schedule' }}
+                              color={colors.pendingYellow}
+                              name={{ ios: 'clock.fill', android: 'schedule', web: 'schedule' }}
                               size={12}
                             />
                           )}
                           <Text
                             style={[
                               styles.statusText,
-                              item.status === 'safe' && styles.safeText,
-                              item.status === 'unsafe' && styles.unsafeText,
+                              (activeTab === 'all' || (item.status === 'safe' && activeTab !== 'unsafe')) && styles.safeText,
+                              (activeTab === 'unsafe' || (item.status === 'unsafe' && activeTab !== 'all')) && styles.unsafeText,
                               item.status === 'review' && styles.reviewText,
                             ]}>
-                            {statusLabel}
+                            {activeTab === 'unsafe'
+                              ? `${item.workerReviews?.filter((w) => w.status === 'unsafe').length || 1} Unsafe`
+                              : activeTab === 'all'
+                              ? `${item.workerReviews?.filter((w) => w.status === 'safe').length || 1} Safe`
+                              : statusLabel}
                           </Text>
                         </View>
 
@@ -221,6 +422,8 @@ export function SubmissionHistoryScreen() {
                             {t('external.history.approvedByEhs')}
                           </Text>
                         ) : null}
+
+                        <Text style={styles.viewDetailsText}>Tap to view details</Text>
                       </View>
                     </View>
                   </Pressable>
@@ -231,10 +434,17 @@ export function SubmissionHistoryScreen() {
         </ScrollView>
 
         {/* Bottom Navigation */}
-        <View style={styles.bottomNav}>
+        <View
+          style={[
+            styles.bottomNav,
+            {
+              paddingBottom: Math.max(insets.bottom, 8),
+              height: 56 + Math.max(insets.bottom, 8),
+            },
+          ]}>
           <Pressable
             accessibilityRole="button"
-            onPress={() => router.replace('/' as any)}
+            onPress={handleGoHome}
             style={({ pressed }) => [styles.navItem, pressed && styles.navPressed]}>
             <Icon
               color={colors.textMuted}
@@ -267,6 +477,15 @@ export function SubmissionHistoryScreen() {
           </Pressable>
         </View>
       </View>
+
+      {/* Bottom Sheet Details Modal for Safe, Unsafe & Pending Inspection Details */}
+      <SubmissionDetailsBottomSheet
+        contextTab={activeTab}
+        visible={isDetailsModalVisible}
+        item={selectedItem}
+        onClose={closeModal}
+        onFixAndResubmit={handleFixAndResubmit}
+      />
     </SafeAreaView>
   );
 }
@@ -274,18 +493,26 @@ export function SubmissionHistoryScreen() {
 const colors = {
   background: '#f9f9ff',
   borderSubtle: '#E4E7EC',
-  chipGreen: 'rgba(22, 163, 74, 0.1)',
-  chipRed: 'rgba(186, 26, 26, 0.1)',
-  chipReview: 'rgba(190, 86, 0, 0.1)',
+  chipGreen: 'rgba(22, 163, 74, 0.12)',
+  chipRed: 'rgba(186, 26, 26, 0.12)',
+  chipYellow: 'rgba(234, 179, 8, 0.15)',
+  chipOrange: 'rgba(234, 88, 12, 0.15)',
+  chipReview: 'rgba(234, 179, 8, 0.15)',
   error: '#ba1a1a',
-  outline: '#717785',
+  outline: '#74777F',
   outlineVariant: '#c0c7d5',
-  primary: '#005cad',
+  primary: '#0082F0',
+  secondary: '#005DB6',
+  tertiary: '#D36001',
+  neutral: '#74777F',
   safetyBlue: '#0082F0',
+  secondaryContainer: '#63a1ff',
   successGreen: '#16A34A',
+  pendingYellow: '#CA8A04',
+  inProgressOrange: '#EA580C',
   surface: '#ffffff',
   surfaceContainer: '#ebedf7',
-  tertiaryContainer: '#be5600',
+  tertiaryContainer: '#CA8A04',
   text: '#181c22',
   textMuted: '#555e6d',
   white: '#ffffff',
@@ -339,6 +566,7 @@ const styles = StyleSheet.create({
     gap: 6,
     marginHorizontal: 16,
     marginTop: 12,
+    marginBottom: 8,
     padding: 4,
   },
   tabButton: {
@@ -346,7 +574,6 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     flex: 1,
     flexDirection: 'row',
-    gap: 8,
     justifyContent: 'center',
     paddingVertical: 10,
   },
@@ -359,43 +586,56 @@ const styles = StyleSheet.create({
   },
   tabButtonText: {
     color: colors.textMuted,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '700',
-    letterSpacing: 0.2,
+    letterSpacing: 0.1,
   },
   tabButtonTextActive: {
     color: colors.white,
   },
-  tabBadge: {
-    backgroundColor: '#dbe0ea',
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
+  floatingBadgeContainer: {
+    alignItems: 'center',
+    marginHorizontal: 16,
+    marginTop: 2,
+    marginBottom: 8,
   },
-  tabBadgeActive: {
-    backgroundColor: 'rgba(255, 255, 255, 0.25)',
+  floatingBadge: {
+    alignItems: 'center',
+    backgroundColor: '#fffbeb',
+    borderColor: '#fde68a',
+    borderRadius: 20,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    shadowColor: '#000000',
+    shadowOffset: { height: 1, width: 0 },
+    shadowOpacity: 0.08,
+    shadowRadius: 3,
+    elevation: 2,
   },
-  tabBadgeText: {
-    color: colors.textMuted,
+  floatingBadgeText: {
+    color: '#b45309',
     fontSize: 12,
     fontWeight: '700',
   },
-  tabBadgeTextActive: {
-    color: colors.white,
-  },
-  infoBanner: {
+  resubmitButton: {
     alignItems: 'center',
+    backgroundColor: '#ebedf7',
+    borderColor: '#c0c7d5',
+    borderRadius: 14,
+    borderWidth: 1,
     flexDirection: 'row',
-    gap: 6,
-    marginHorizontal: 16,
-    marginTop: 10,
-    marginBottom: 4,
+    gap: 4,
+    marginLeft: 'auto',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
   },
-  infoText: {
-    color: colors.textMuted,
-    fontSize: 12,
-    fontWeight: '500',
-    lineHeight: 16,
+  resubmitButtonText: {
+    color: '#00376f',
+    fontSize: 11,
+    fontWeight: '700',
   },
   scroll: {
     flex: 1,
@@ -442,7 +682,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   feedTitleRow: {
-    alignItems: 'baseline',
+    alignItems: 'center',
     flexDirection: 'row',
     gap: 8,
     justifyContent: 'space-between',
@@ -459,10 +699,13 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '500',
     lineHeight: 16,
+    textAlign: 'right',
+    flexShrink: 0,
   },
   metaRow: {
     alignItems: 'center',
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
   },
   statusChip: {
@@ -495,12 +738,28 @@ const styles = StyleSheet.create({
     color: colors.error,
   },
   reviewText: {
-    color: colors.tertiaryContainer,
+    color: colors.pendingYellow,
   },
   badgeHint: {
     color: colors.textMuted,
     fontSize: 11,
     fontWeight: '500',
+  },
+  workerSummaryText: {
+    color: colors.textMuted,
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: -2,
+  },
+  viewDetailsContainer: {
+    justifyContent: 'center',
+    alignItems: 'flex-end',
+    paddingLeft: 4,
+  },
+  viewDetailsText: {
+    color: colors.primary,
+    fontSize: 11,
+    fontWeight: '600',
   },
   emptyContainer: {
     alignItems: 'center',
@@ -514,38 +773,45 @@ const styles = StyleSheet.create({
   },
   bottomNav: {
     alignItems: 'center',
-    backgroundColor: colors.surface,
+    backgroundColor: '#ffffff',
     borderTopColor: colors.outlineVariant,
     borderTopWidth: 1,
     flexDirection: 'row',
-    height: 70,
     justifyContent: 'space-around',
-    paddingBottom: 8,
-    paddingTop: 8,
+    paddingHorizontal: 8,
+    shadowColor: '#000000',
+    shadowOffset: { height: -2, width: 0 },
+    shadowOpacity: 0.12,
+    shadowRadius: 8,
+    elevation: 8,
+  },
+  navItemActive: {
+    alignItems: 'center',
+    backgroundColor: colors.secondaryContainer,
+    borderRadius: 999,
+    flex: 1,
+    justifyContent: 'center',
+    marginHorizontal: 4,
+    paddingVertical: 4,
+    transform: [{ scale: 0.95 }],
   },
   navItem: {
     alignItems: 'center',
     flex: 1,
-    gap: 4,
-    justifyContent: 'center',
-    paddingVertical: 4,
-  },
-  navItemActive: {
-    alignItems: 'center',
-    flex: 1,
-    gap: 4,
     justifyContent: 'center',
     paddingVertical: 4,
   },
   navText: {
     color: colors.textMuted,
-    fontSize: 12,
-    fontWeight: '500',
+    fontSize: 10,
+    fontWeight: '700',
+    marginTop: 2,
   },
   navTextActive: {
     color: '#00376f',
-    fontSize: 12,
+    fontSize: 10,
     fontWeight: '700',
+    marginTop: 2,
   },
   navPressed: {
     opacity: 0.7,

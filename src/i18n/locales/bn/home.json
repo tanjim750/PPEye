@@ -1,8 +1,13 @@
 {
   "externalTitle": "PPE জমা",
   "internalTitle": "রিভিউ ড্যাশবোর্ড",
+  "greetings": {
+    "morning": "শুভ সকাল",
+    "afternoon": "শুভ বিকেল",
+    "evening": "শুভ সন্ধ্যা"
+  },
   "external": {
-    "greeting": "শুভ সকাল,\n{{name}}",
+    "greeting": "{{timeGreeting}},\n{{name}}",
     "company": "{{vendor}} · {{team}}",
     "captureTitle": "PPE চেক জমা দিন",
     "captureDescription": "সামনের, পেছনের এবং সাইটের অন্যান্য ছবি যোগ করুন",
@@ -22,6 +27,7 @@
       "review": "রিভিউ"
     },
     "recent": {
+      "worker": "কর্মী #{{number}}",
       "worker121": "কর্মী #১২১",
       "worker122": "কর্মী #১২২",
       "worker123": "কর্মী #১২৩",
@@ -39,35 +45,38 @@
       "worker135": "কর্মী #১৩৫",
       "worker136": "কর্মী #১৩৬",
       "worker137": "কর্মী #১৩৭",
-      "time1520": "আজ, বিকাল ৩:২০",
-      "time1510": "আজ, বিকাল ৩:১০",
-      "time1420": "আজ, দুপুর ২:২০",
-      "time1345": "আজ, দুপুর ১:৪৫",
-      "time1215": "আজ, দুপুর ১২:১৫",
-      "time1130": "আজ, সকাল ১১:৩০",
-      "time1100": "আজ, সকাল ১১:০০",
-      "time1042": "আজ, সকাল ১০:৪২",
-      "time0945": "আজ, সকাল ৯:৪৫",
-      "time0915": "আজ, সকাল ৯:১৫",
-      "yesterday1630": "গতকাল, বিকাল ৪:৩০",
-      "yesterday1515": "গতকাল, বিকাল ৩:১৫",
-      "yesterday1415": "গতকাল, দুপুর ২:১৫",
-      "today": "আজ, সকাল ১০:৩০",
-      "yesterday": "গতকাল, বিকাল ৪:৩০"
+      "time1520": "বিকাল ৩:২০",
+      "time1510": "বিকাল ৩:১০",
+      "time1420": "দুপুর ২:২০",
+      "time1345": "দুপুর ১:৪৫",
+      "time1215": "দুপুর ১২:১৫",
+      "time1130": "সকাল ১১:৩০",
+      "time1100": "সকাল ১১:০০",
+      "time1042": "সকাল ১০:৪২",
+      "time0945": "সকাল ৯:৪৫",
+      "time0915": "সকাল ৯:১৫",
+      "yesterday1630": "গতকাল",
+      "yesterday1515": "গতকাল",
+      "yesterday1415": "গতকাল",
+      "today": "সকাল ১০:৩০",
+      "yesterday": "গতকাল"
     },
     "history": {
       "title": "History",
       "allTab": "All History",
       "pendingTab": "All pending",
+      "unsafeTab": "All Unsafe",
       "noSafe": "কোনো রেকর্ড নেই",
       "noPending": "কোনো অপেক্ষমাণ জমা নেই",
+      "noUnsafe": "কোনো আনসেফ রেকর্ড পাওয়া যায়নি",
       "safeSub": "অনুমোদিত সেফ কর্মী (সময় অনুসারে সাজানো)",
       "pendingSub": "EHS রিভিউর অপেক্ষায় থাকা কর্মী (সময় অনুসারে সাজানো)",
-      "approvedByEhs": "EHS দ্বারা অনুমোদিত"
+      "approvedByEhs": "EHS দ্বারা অনুমোদিত",
+      "waitingCount": "{{count}}টি রিভিউ অপেক্ষমাণ"
     }
   },
   "internal": {
-    "greeting": "শুভ সকাল, {{name}}",
+    "greeting": "{{timeGreeting}}, {{name}}",
     "role": "EHS প্রতিনিধি",
     "reviewTitle": "PPE Pendings Reviewes",
     "waitingCount": "{{count}}টি রিভিউ অপেক্ষমাণ",
@@ -85,7 +94,7 @@
       "reviewed": "রিভিউ সম্পন্ন"
     },
     "reviewItems": {
-      "rahimLead": "রহিম মিয়া · {{count}} কর্মী",
+      "rahimLead": "টিম লিডার · {{count}} কর্মী",
       "karimLead": "করিম হাসান · টিম লিডার",
       "shakibLead": "সাকিব আহমেদ · টিম লিডার",
       "workersPhotos": "{{workers}} কর্মী · {{photos}} PPE ছবি",

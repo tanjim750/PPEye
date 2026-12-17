@@ -1,29 +1,64 @@
-import { useRouter } from 'expo-router';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useCallback, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '@/components/ui/Icon';
-import { useReviews } from '@/features/reviews/services/reviews.service';
+import { formatReviewTime, ReviewItem, useReviews } from '@/features/reviews/services/reviews.service';
+import { InProgressLimitModal } from '@/features/reviews/components/InProgressLimitModal';
 
 const reviewerColors = {
   background: '#f9f9ff',
-  chipOrange: 'rgba(152, 67, 0, 0.1)',
+  chipGreen: 'rgba(22, 163, 74, 0.12)',
+  chipOrange: 'rgba(234, 88, 12, 0.15)',
+  chipYellow: 'rgba(234, 179, 8, 0.15)',
+  chipRed: 'rgba(186, 26, 26, 0.12)',
   outlineVariant: '#c0c7d5',
-  primary: '#005cad',
+  primary: '#0082F0',
+  secondary: '#005DB6',
+  tertiary: '#D36001',
+  neutral: '#74777F',
   primaryFixed: '#d5e3ff',
   surface: '#ffffff',
   surfaceContainerHigh: '#e5e8f1',
   text: '#181c22',
   textMuted: '#404753',
-  warningOrange: '#984300',
+  warningOrange: '#EA580C',
+  pendingYellow: '#CA8A04',
   white: '#ffffff',
 };
 
 export function ReviewQueueScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { t } = useTranslation('home');
-  const { pendingReviews } = useReviews();
+  const { pendingReviews, inProgressCount, syncReviewsFromSupabase } = useReviews();
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isInProgressLimitModalVisible, setIsInProgressLimitModalVisible] = useState(false);
+
+  const handleItemPress = useCallback(
+    (item: ReviewItem) => {
+      if (inProgressCount >= 3 && !item.isDraft) {
+        setIsInProgressLimitModalVisible(true);
+        return;
+      }
+      router.push(`/review/${item.id}` as any);
+    },
+    [inProgressCount, router]
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      syncReviewsFromSupabase();
+    }, [syncReviewsFromSupabase])
+  );
+
+  const handleRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    await syncReviewsFromSupabase();
+    setIsRefreshing(false);
+  }, [syncReviewsFromSupabase]);
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -41,7 +76,7 @@ export function ReviewQueueScreen() {
               size={22}
             />
           </Pressable>
-          <Text style={styles.headerTitle}>Reviewes Pending</Text>
+          <Text style={styles.headerTitle}>Reviews Pending</Text>
           <View style={styles.headerPlaceholder} />
         </View>
 
@@ -49,7 +84,14 @@ export function ReviewQueueScreen() {
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
-          style={styles.scroll}>
+          style={styles.scroll}
+          refreshControl={
+            <RefreshControl
+              refreshing={isRefreshing}
+              onRefresh={handleRefresh}
+              tintColor="#0082F0"
+            />
+          }>
           {/* Floating Pill Counter Badge */}
           {pendingReviews.length > 0 && (
             <View style={styles.floatingBadgeContainer}>
@@ -85,7 +127,7 @@ export function ReviewQueueScreen() {
                 <Pressable
                   accessibilityRole="button"
                   key={item.id}
-                  onPress={() => router.push(`/review/${item.id}` as any)}
+                  onPress={() => handleItemPress(item)}
                   style={({ pressed }) => [
                     styles.feedRow,
                     index < pendingReviews.length - 1 && styles.feedDivider,
@@ -103,7 +145,19 @@ export function ReviewQueueScreen() {
                         </View>
                       )}
                       <View style={styles.identityCopy}>
-                        <Text style={styles.vendor}>{item.vendor}</Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Text style={styles.vendor}>{item.vendor}</Text>
+                          {item.isDraft && (
+                            <View style={styles.draftBadge}>
+                              <Icon
+                                color={reviewerColors.warningOrange}
+                                name={{ ios: 'pencil', android: 'edit', web: 'edit' }}
+                                size={10}
+                              />
+                              <Text style={styles.draftBadgeText}>In Progress</Text>
+                            </View>
+                          )}
+                        </View>
                         <Text style={styles.teamLead}>
                           {item.teamLeadKey
                             ? t(`internal.reviewItems.${item.teamLeadKey}`, {
@@ -115,11 +169,7 @@ export function ReviewQueueScreen() {
                       </View>
                     </View>
                     <Text style={styles.time}>
-                      {item.timeKey
-                        ? t(`internal.reviewItems.${item.timeKey}`, {
-                            defaultValue: item.timeDisplay,
-                          })
-                        : item.timeDisplay}
+                      {formatReviewTime(item)}
                     </Text>
                   </View>
 
@@ -127,21 +177,36 @@ export function ReviewQueueScreen() {
                     <Text style={styles.location}>
                       {item.location} ·{' '}
                       {t('internal.reviewItems.workersPhotos', {
-                        photos: item.photos,
+                        photos: item.workers * 2,
                         workers: item.workers,
-                        defaultValue: `${item.workers} workers · ${item.photos} PPE photos`,
+                        defaultValue: `${item.workers} workers · ${item.workers * 2} PPE photos`,
                       })}
                     </Text>
-                    <View style={[styles.statusChip, styles.waitingChip]}>
-                      <Icon
-                        color={reviewerColors.warningOrange}
-                        name={{ ios: 'clock', android: 'schedule', web: 'schedule' }}
-                        size={14}
-                      />
-                      <Text style={[styles.statusText, styles.waitingText]}>
-                        {t('internal.statuses.waiting', { defaultValue: 'Waiting for review' })}
-                      </Text>
-                    </View>
+                    {item.isDraft ? (
+                      <View style={[styles.statusChip, styles.inProgressChip]}>
+                        <Icon
+                          color={reviewerColors.warningOrange}
+                          name={{ ios: 'clock.arrow.circlepath', android: 'pending', web: 'pending' }}
+                          size={14}
+                        />
+                        <Text style={[styles.statusText, styles.inProgressText]}>
+                          {item.workerReviews && item.workerReviews.length > 0
+                            ? `In Progress · ${item.workerReviews.length} of ${item.workers} reviewed`
+                            : `Review Started · 0 of ${item.workers}`}
+                        </Text>
+                      </View>
+                    ) : (
+                      <View style={[styles.statusChip, styles.waitingChip]}>
+                        <Icon
+                          color={reviewerColors.pendingYellow}
+                          name={{ ios: 'clock.fill', android: 'schedule', web: 'schedule' }}
+                          size={14}
+                        />
+                        <Text style={[styles.statusText, styles.waitingText]}>
+                          {t('internal.statuses.waiting', { defaultValue: 'Waiting for review' })}
+                        </Text>
+                      </View>
+                    )}
                   </View>
                 </Pressable>
               ))}
@@ -150,7 +215,14 @@ export function ReviewQueueScreen() {
         </ScrollView>
 
         {/* Bottom Navigation */}
-        <View style={styles.bottomNav}>
+        <View
+          style={[
+            styles.bottomNav,
+            {
+              paddingBottom: Math.max(insets.bottom, 10),
+              height: 56 + Math.max(insets.bottom, 10),
+            },
+          ]}>
           <Pressable
             accessibilityRole="button"
             onPress={() => router.push('/' as any)}
@@ -200,6 +272,12 @@ export function ReviewQueueScreen() {
             </Text>
           </Pressable>
         </View>
+
+        <InProgressLimitModal
+          visible={isInProgressLimitModalVisible}
+          inProgressCount={inProgressCount}
+          onClose={() => setIsInProgressLimitModalVisible(false)}
+        />
       </View>
     </SafeAreaView>
   );
@@ -249,7 +327,7 @@ const styles = StyleSheet.create({
   floatingBadge: {
     alignItems: 'center',
     backgroundColor: '#ffffff',
-    borderColor: 'rgba(152, 67, 0, 0.2)',
+    borderColor: 'rgba(234, 179, 8, 0.3)',
     borderRadius: 999,
     borderWidth: 1,
     elevation: 3,
@@ -263,7 +341,7 @@ const styles = StyleSheet.create({
     shadowRadius: 6,
   },
   floatingBadgeText: {
-    color: reviewerColors.warningOrange,
+    color: reviewerColors.pendingYellow,
     fontSize: 12,
     fontWeight: '600',
     letterSpacing: 0.2,
@@ -370,7 +448,14 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   waitingChip: {
+    backgroundColor: reviewerColors.chipYellow,
+    borderColor: 'rgba(234, 179, 8, 0.3)',
+    borderWidth: 1,
+  },
+  inProgressChip: {
     backgroundColor: reviewerColors.chipOrange,
+    borderColor: 'rgba(234, 88, 12, 0.3)',
+    borderWidth: 1,
   },
   statusText: {
     fontSize: 11,
@@ -378,7 +463,28 @@ const styles = StyleSheet.create({
     lineHeight: 14,
   },
   waitingText: {
+    color: reviewerColors.pendingYellow,
+    fontWeight: '600',
+  },
+  inProgressText: {
     color: reviewerColors.warningOrange,
+    fontWeight: '600',
+  },
+  draftBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: reviewerColors.chipOrange,
+    borderColor: 'rgba(234, 88, 12, 0.3)',
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  draftBadgeText: {
+    color: reviewerColors.warningOrange,
+    fontSize: 10,
+    fontWeight: '700',
   },
   emptyState: {
     alignItems: 'center',
@@ -401,14 +507,15 @@ const styles = StyleSheet.create({
     borderTopColor: reviewerColors.outlineVariant,
     borderTopWidth: 1,
     flexDirection: 'row',
-    height: 64,
     justifyContent: 'space-around',
     alignItems: 'center',
-    paddingHorizontal: 12,
+    paddingHorizontal: 8,
   },
   navItem: {
     alignItems: 'center',
+    flex: 1,
     justifyContent: 'center',
+    marginHorizontal: 2,
     paddingVertical: 4,
   },
   navPressed: {
@@ -418,8 +525,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: '#64a1fe',
     borderRadius: 999,
+    flex: 1,
     justifyContent: 'center',
-    paddingHorizontal: 20,
+    marginHorizontal: 2,
     paddingVertical: 4,
   },
   navText: {
